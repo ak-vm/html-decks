@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block title %}{{ folder.name }} &middot; html_decks{% endblock %}
+{% block topbar_right %}
+  <form method="post" action="/admin/logout" class="inline">
+    <span class="muted">Signed in as <strong>{{ admin.username }}</strong></span>
+    <button type="submit" class="btn link">Sign out</button>
+  </form>
+{% endblock %}
+
+{% block content %}
+<p><a href="/admin">&larr; All folders</a></p>
+
+<section class="card">
+  <h1>{{ folder.name }}</h1>
+  <p class="muted">Slug: <code>{{ folder.slug }}</code></p>
+
+  <h2>Sharing</h2>
+  <form method="post" action="/admin/folders/{{ folder.id }}/share" class="stack">
+    <label class="checkbox">
+      <input type="checkbox" name="is_shared" {% if folder.is_shared %}checked{% endif %} />
+      <span>Make this folder shareable via a public link</span>
+    </label>
+
+    <label class="checkbox">
+      <input type="checkbox" name="has_password" {% if folder.is_password_protected %}checked{% endif %} />
+      <span>Require a password to view</span>
+    </label>
+
+    <label>
+      <span>Password
+        {% if folder.is_password_protected %}
+          <small class="muted">(leave blank to keep current)</small>
+        {% endif %}
+      </span>
+      <input type="password" name="password" minlength="4" maxlength="128"
+             placeholder="{% if folder.is_password_protected %}•••••••• (saved){% else %}Set a password{% endif %}" />
+    </label>
+
+    <div class="row">
+      <button type="submit" class="btn primary">Save sharing settings</button>
+    </div>
+  </form>
+
+  {% if folder.is_shared and public_url %}
+    <div class="alert info">
+      <div><strong>Public link:</strong></div>
+      <code class="link">{{ public_url }}</code>
+      {% if folder.is_password_protected %}
+        <div><small>Viewers will be prompted for the folder password.</small></div>
+      {% endif %}
+      <form method="post" action="/admin/folders/{{ folder.id }}/rotate-link"
+            onsubmit="return confirm('Rotating will invalidate the existing public link. Continue?');"
+            class="inline">
+        <button type="submit" class="btn small">Rotate link</button>
+      </form>
+    </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Decks</h2>
+
+  <form method="post" action="/admin/folders/{{ folder.id }}/decks" enctype="multipart/form-data" class="stack">
+    <label>
+      <span>Display name</span>
+      <input type="text" name="name" placeholder="My deck" required maxlength="200" />
+    </label>
+    <label>
+      <span>HTML file (max {{ max_upload_mb }} MB, .html or .htm)</span>
+      <input type="file" name="file" accept=".html,.htm,text/html" required />
+    </label>
+    <div class="row">
+      <button type="submit" class="btn primary">Upload deck</button>
+    </div>
+  </form>
+
+  {% if decks %}
+    <table class="grid">
+      <thead>
+        <tr><th>Name</th><th>Size</th><th>URL slug</th><th></th></tr>
+      </thead>
+      <tbody>
+      {% for d in decks %}
+        <tr>
+          <td>
+            <strong>{{ d.name }}</strong>
+            <form method="post" action="/admin/decks/{{ d.id }}/rename" class="inline-form">
+              <input type="text" name="name" value="{{ d.name }}" maxlength="200" />
+              <button type="submit" class="btn small">Rename</button>
+            </form>
+          </td>
+          <td>{{ '%.1f'|format(d.size_bytes / 1024) }} KB</td>
+          <td><code>{{ d.slug }}</code></td>
+          <td>
+            <form method="post" action="/admin/decks/{{ d.id }}/replace" enctype="multipart/form-data" class="inline-form">
+              <input type="file" name="file" accept=".html,.htm,text/html" required />
+              <button type="submit" class="btn small">Replace</button>
+            </form>
+            <form method="post" action="/admin/decks/{{ d.id }}/delete"
+                  onsubmit="return confirm('Delete deck “{{ d.name }}”?');" class="inline">
+              <button type="submit" class="btn danger small">Delete</button>
+            </form>
+            {% if folder.is_shared and folder.share_token %}
+              <a class="btn small" target="_blank" rel="noopener" href="/s/{{ folder.share_token }}/{{ d.slug }}">Open</a>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">No decks uploaded yet.</p>
+  {% endif %}
+</section>
+{% endblock %}

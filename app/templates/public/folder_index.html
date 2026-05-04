@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}{{ folder.name }}{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>{{ folder.name }}</h1>
+  {% if decks %}
+    <ul class="deck-list">
+      {% for d in decks %}
+        <li><a href="/s/{{ share_token }}/{{ d.slug }}">{{ d.name }}</a></li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p class="muted">No decks have been published in this folder yet.</p>
+  {% endif %}
+</section>
+{% endblock %}

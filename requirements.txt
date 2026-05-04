@@ -1,0 +1,33 @@
+# --- Web framework ---
+fastapi==0.115.5
+uvicorn[standard]==0.32.1
+# Production process manager (used by `make run-prod`)
+gunicorn==23.0.0
+
+# --- Templating, forms, file uploads ---
+jinja2==3.1.4
+python-multipart==0.0.18
+itsdangerous==2.2.0
+
+# --- ORM + SQLite (multi-thread safe via WAL) ---
+sqlalchemy==2.0.36
+
+# --- Security ---
+# bcrypt for hashing admin + folder share passwords
+bcrypt==4.2.1
+# passlib provides a stable hashing facade
+passlib[bcrypt]==1.7.4
+
+# --- Settings / config ---
+pydantic==2.10.3
+pydantic-settings==2.6.1
+
+# --- Rate limiting (brute-force protection on password endpoints) ---
+slowapi==0.1.9
+
+# --- Dev / quality of life ---
+python-dotenv==1.0.1
+
+# --- Testing (API-boundary tests via FastAPI TestClient) ---
+pytest==8.3.4
+httpx==0.28.1

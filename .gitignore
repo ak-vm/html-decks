@@ -216,3 +216,29 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ---------------------------------------------------------------------------
+# html_decks project-specific
+# ---------------------------------------------------------------------------
+# Local SQLite database files (and WAL/SHM journals)
+db/*.sqlite
+db/*.sqlite-journal
+db/*.sqlite-wal
+db/*.sqlite-shm
+
+# Uploaded HTML deck files (real content, not source)
+data/decks/
+
+# Local secrets / runtime
+# Note: `.env` IS the source of truth for admin credentials & SECRET_KEY,
+# so it MUST NOT be committed. `.env.example` is the tracked template.
+.env
+!.env.example
+*.bak
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# DB
+db/
