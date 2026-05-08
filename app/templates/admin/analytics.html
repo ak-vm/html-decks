@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block title %}Analytics &middot; html_decks{% endblock %}
+{% block topbar_right %}
+  <span class="muted">Signed in as <strong>{{ admin.username }}</strong></span>
+  <a class="btn link" href="/admin">Folders</a>
+  <form method="post" action="/admin/logout" class="inline">
+    <button type="submit" class="btn link">Sign out</button>
+  </form>
+{% endblock %}
+
+{% block content %}
+<section class="card">
+  <h1>Analytics</h1>
+  <p class="muted">Per-share-link viewing data, sourced from Google Analytics 4. See <code>ANALYTICS.md</code> for setup.</p>
+
+  <ul class="muted small">
+    <li>Snippet injection: {% if ga_injection_enabled %}<span class="pill ok">enabled</span>{% else %}<span class="pill warn">disabled (set GA_MEASUREMENT_ID)</span>{% endif %}</li>
+    <li>Reporting API: {% if ga_reporting_enabled %}<span class="pill ok">enabled</span> (property <code>{{ ga_property_id }}</code>){% else %}<span class="pill warn">disabled (set GA_PROPERTY_ID + GA_CREDENTIALS_FILE)</span>{% endif %}</li>
+    <li><strong>Note:</strong> GA4 does not expose individual viewer IPs. The closest geographic resolution is country / region / city.</li>
+  </ul>
+
+  {% if error %}
+    <div class="alert error">{{ error }}</div>
+  {% endif %}
+</section>
+
+{% if ga_reporting_enabled and not error %}
+<section class="card">
+  <h2>Aggregate per share link <small class="muted">(last {{ days }} days)</small></h2>
+  <form method="get" action="/admin/analytics" class="row">
+    <label class="inline-form">
+      <span class="muted small">Window:</span>
+      <select name="days">
+        {% for d in [7, 14, 30, 60, 90] %}
+          <option value="{{ d }}" {% if d == days %}selected{% endif %}>{{ d }} days</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit" class="btn small">Apply</button>
+  </form>
+
+  {% if summaries %}
+    <table class="grid">
+      <thead>
+        <tr>
+          <th>Share link</th>
+          <th>Folder</th>
+          <th>Purpose</th>
+          <th>Total opens</th>
+          <th>Unique viewers</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for s in summaries %}
+        {% set meta = link_index.get(s.share_link_uid) %}
+        <tr>
+          <td><code>{{ s.share_link_uid }}</code></td>
+          <td>{% if meta %}{{ meta.folder_name }}{% else %}<span class="muted">(unknown)</span>{% endif %}</td>
+          <td>{% if meta and meta.purpose %}{{ meta.purpose }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+          <td>{{ s.total_opens }}</td>
+          <td>{{ s.unique_users }}</td>
+          <td><a class="btn small" href="/admin/analytics?link_uid={{ s.share_link_uid }}&days={{ days }}">View detail</a></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">No <code>deck_view</code> events received yet. (After GA4 setup, allow a few minutes for the first events to appear.)</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Recent activity {% if selected_link_uid %}<small class="muted">— share link <code>{{ selected_link_uid }}</code></small>{% endif %}</h2>
+  <p class="muted small">Each row aggregates events that occurred in the same minute, country, city, and device category.</p>
+  {% if recent %}
+    <table class="grid">
+      <thead>
+        <tr>
+          <th>When (UTC)</th>
+          <th>Country</th>
+          <th>City</th>
+          <th>Device</th>
+          <th>Opens</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for r in recent %}
+        <tr>
+          <td><code>{{ r.when }}</code></td>
+          <td>{{ r.country }}</td>
+          <td>{{ r.city }}</td>
+          <td>{{ r.device }}</td>
+          <td>{{ r.opens }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">No recent activity to show.</p>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if not ga_reporting_enabled %}
+<section class="card">
+  <p class="muted">Once Google Analytics is configured, this page will show:</p>
+  <ul class="muted">
+    <li>Total opens and unique viewers per share link</li>
+    <li>Minute-level activity feed (country, city, device — IP not available)</li>
+  </ul>
+  <p>Read <code>ANALYTICS.md</code> for the GA4 property + service account walkthrough.</p>
+</section>
+{% endif %}
+{% endblock %}

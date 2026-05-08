@@ -55,6 +55,10 @@ os.environ["MAX_UPLOAD_MB"] = "1"  # small cap so the size test is cheap
 os.environ["APP_BASE_URL"] = "http://testserver"
 os.environ["ADMIN_SESSION_MINUTES"] = "60"
 os.environ["FOLDER_UNLOCK_MINUTES"] = "60"
+# GA off by default so injection tests can opt in by monkeypatching.
+os.environ["GA_MEASUREMENT_ID"] = ""
+os.environ["GA_PROPERTY_ID"] = ""
+os.environ["GA_CREDENTIALS_FILE"] = ""
 
 # Note: pydantic-settings gives env vars higher priority than the
 # local .env file, so the values above always win even if a developer
@@ -185,10 +189,18 @@ def parse_folder_id_from_location(location: str) -> int:
     return int(m.group(1))
 
 
-def create_folder(admin_client: TestClient, name: str) -> int:
+def create_folder(
+    admin_client: TestClient,
+    name: str,
+    *,
+    purpose: str | None = None,
+) -> int:
     """POST a new folder via the admin API; return its id."""
+    data: dict[str, str] = {"name": name}
+    if purpose is not None:
+        data["purpose"] = purpose
     resp = admin_client.post(
-        "/admin/folders", data={"name": name}, follow_redirects=False
+        "/admin/folders", data=data, follow_redirects=False
     )
     assert resp.status_code == 303, resp.text
     return parse_folder_id_from_location(resp.headers["location"])
@@ -213,46 +225,89 @@ def upload_deck(
     assert resp.status_code == 303, resp.text
 
 
-def set_share(
+# ----------------------------------------------------------------------
+# Share-link helpers (the sharing model is now: 1 folder -> N share
+# links, each with its own optional password and purpose).
+# ----------------------------------------------------------------------
+def create_share_link(
     admin_client: TestClient,
     folder_id: int,
     *,
-    is_shared: bool,
     has_password: bool = False,
     password: str | None = None,
-) -> None:
-    """Update sharing settings on a folder."""
+    purpose: str | None = None,
+    expect_status: int = 303,
+) -> "TestClient.response_class | None":  # type: ignore[name-defined]
+    """POST a new share link. Returns the raw response so callers can
+    assert on redirects / error codes."""
     data: dict[str, str] = {}
-    if is_shared:
-        data["is_shared"] = "on"
     if has_password:
         data["has_password"] = "on"
     if password is not None:
         data["password"] = password
+    if purpose is not None:
+        data["purpose"] = purpose
     resp = admin_client.post(
-        f"/admin/folders/{folder_id}/share", data=data, follow_redirects=False
+        f"/admin/folders/{folder_id}/links",
+        data=data,
+        follow_redirects=False,
     )
-    # 303 on success, 400 on validation error (the caller can assert that).
-    assert resp.status_code in (303, 400), resp.text
+    assert resp.status_code == expect_status, (
+        f"create_share_link expected {expect_status}, got {resp.status_code}: {resp.text}"
+    )
+    return resp
 
 
-def share_token_of(admin_client: TestClient, folder_id: int) -> str:
-    """Read the public share token off the admin folder page (HTML)."""
+_LINK_ROW_RE = re.compile(
+    r"<code>(?P<uid>[A-Za-z0-9_\-]{4,})</code>\s*</td>\s*"
+    r"<td><code class=\"link\">[^<]*?/s/(?P<token>[A-Za-z0-9_\-]+)/",
+    re.DOTALL,
+)
+
+
+def list_share_links(admin_client: TestClient, folder_id: int) -> list[dict]:
+    """Read share-link rows off the admin folder page.
+
+    Returns a list of dicts: ``{"uid": str, "token": str}``, in the
+    order they appear on the page.
+    """
     resp = admin_client.get(f"/admin/folders/{folder_id}")
-    assert resp.status_code == 200
-    m = _SHARE_TOKEN_RE.search(resp.text)
-    assert m, "no share token visible on admin folder page"
-    return m.group(1)
+    assert resp.status_code == 200, resp.text
+    links: list[dict] = []
+    for m in _LINK_ROW_RE.finditer(resp.text):
+        links.append({"uid": m.group("uid"), "token": m.group("token")})
+    return links
+
+
+def first_share_token(admin_client: TestClient, folder_id: int) -> str:
+    links = list_share_links(admin_client, folder_id)
+    assert links, "no share links visible on admin folder page"
+    return links[0]["token"]
+
+
+_SHARE_LINK_ID_RE = re.compile(r"/admin/links/(\d+)/")
+
+
+def link_db_ids(admin_client: TestClient, folder_id: int) -> list[int]:
+    """Parse all ``/admin/links/{id}/...`` URLs off the page."""
+    resp = admin_client.get(f"/admin/folders/{folder_id}")
+    assert resp.status_code == 200, resp.text
+    seen: list[int] = []
+    for m in _SHARE_LINK_ID_RE.finditer(resp.text):
+        i = int(m.group(1))
+        if i not in seen:
+            seen.append(i)
+    return seen
 
 
 def deck_slug_of(admin_client: TestClient, folder_id: int, deck_name: str) -> str:
     """Best-effort slug parse: read the admin folder page and find the deck row.
 
-    The admin folder page renders ``<code>{slug}</code>`` next to each deck.
+    The admin folder page renders ``<code>{slug}</code>`` in a column on
+    the deck row. We anchor on the deck row's ``<strong>name</strong>``.
     """
     resp = admin_client.get(f"/admin/folders/{folder_id}")
     assert resp.status_code == 200
-    # Find rows where the deck name appears, then the closest <code>...</code>
     pattern = (
         r"<strong>"
         + re.escape(deck_name)
@@ -261,3 +316,22 @@ def deck_slug_of(admin_client: TestClient, folder_id: int, deck_name: str) -> st
     m = re.search(pattern, resp.text, re.DOTALL)
     assert m, f"could not find slug for deck {deck_name!r} in folder page"
     return m.group(1)
+
+
+# Convenience: create the simplest possible share link (no password)
+# and return the public token. Wraps the two-step flow.
+def share_folder(
+    admin_client: TestClient,
+    folder_id: int,
+    *,
+    password: str | None = None,
+    purpose: str | None = None,
+) -> str:
+    create_share_link(
+        admin_client,
+        folder_id,
+        has_password=password is not None,
+        password=password,
+        purpose=purpose,
+    )
+    return first_share_token(admin_client, folder_id)

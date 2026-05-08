@@ -1,16 +1,23 @@
 """SQLAlchemy ORM models.
 
-The schema is intentionally tiny:
+Schema
+------
+* ``Folder``     – a logical grouping of HTML decks. Folders no longer
+  have any sharing fields directly; sharing happens via ``ShareLink``
+  rows so the same folder can be shared with many viewers under
+  independent links + passwords + purposes.
 
-* ``Folder`` – a logical group of HTML decks. May be made "shared" with
-  an optional bcrypt-hashed password. The public share URL uses an
-  unguessable token, not the database id.
-* ``Deck``   – one uploaded HTML file inside a folder.
+* ``Deck``       – one uploaded HTML file inside a folder.
+
+* ``ShareLink``  – a public URL for a folder. A folder can have any
+  number of share links; each one has its own unguessable token,
+  optional bcrypt-hashed password, and optional human-friendly
+  ``purpose`` field (e.g. "Customer ACME demo").
 
 The admin user lives ONLY in ``.env`` (``ADMIN_USERNAME`` /
-``ADMIN_PASSWORD``); there is no ``admins`` table. Folder share
-passwords are bcrypt-hashed before being stored — plaintext is never
-persisted.
+``ADMIN_PASSWORD``); there is no ``admins`` table. All folder and
+share passwords are bcrypt-hashed before persistence — plaintext is
+never stored.
 """
 
 from __future__ import annotations
@@ -23,6 +30,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     func,
 )
@@ -35,16 +43,16 @@ class Folder(Base):
     __tablename__ = "folders"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # Short unguessable identifier shown in the admin UI so the operator
+    # can tell two folders with the same name apart.
+    uid: Mapped[str] = mapped_column(String(16), unique=True, nullable=False, index=True)
+    # Display name. NOT unique — many folders may share a name.
     name: Mapped[str] = mapped_column(String(120), nullable=False)
-    # Slug used inside admin URLs (human-friendly). Globally unique.
-    slug: Mapped[str] = mapped_column(String(140), unique=True, nullable=False, index=True)
-    # Random unguessable token used in PUBLIC share URLs.
-    # Generated only when the folder is shared; rotates if sharing is reset.
-    share_token: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True, index=True)
-
-    is_shared: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    # Null = no password required for viewers
-    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # URL-friendly slug derived from name, for display only. Not unique.
+    slug: Mapped[str] = mapped_column(String(140), nullable=False)
+    # Optional free-form text the admin uses to remember why a folder
+    # was created (e.g. "Q3 customer outreach material").
+    purpose: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
@@ -56,10 +64,11 @@ class Folder(Base):
         cascade="all, delete-orphan",
         order_by="Deck.name",
     )
-
-    @property
-    def is_password_protected(self) -> bool:
-        return bool(self.password_hash)
+    share_links: Mapped[list["ShareLink"]] = relationship(
+        back_populates="folder",
+        cascade="all, delete-orphan",
+        order_by="ShareLink.created_at.desc()",
+    )
 
 
 class Deck(Base):
@@ -86,3 +95,43 @@ class Deck(Base):
     )
 
     folder: Mapped[Folder] = relationship(back_populates="decks")
+
+
+class ShareLink(Base):
+    """A publicly-shareable URL for a folder.
+
+    Each ShareLink owns its own token + (optional) password + purpose,
+    so a single folder can be shared with multiple distinct audiences
+    using independent links – revoking one does not affect the others.
+    """
+
+    __tablename__ = "share_links"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    folder_id: Mapped[int] = mapped_column(
+        ForeignKey("folders.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+
+    # Short identifier shown in the admin UI (8 url-safe chars).
+    uid: Mapped[str] = mapped_column(String(16), unique=True, nullable=False, index=True)
+    # The unguessable token used in the public URL: /s/{share_token}/...
+    share_token: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+
+    # Optional bcrypt-hashed password gating the link.
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    # Optional human-friendly note ("Demo for ACME, March 14th").
+    purpose: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    folder: Mapped[Folder] = relationship(back_populates="share_links")
+
+    @property
+    def is_password_protected(self) -> bool:
+        return bool(self.password_hash)

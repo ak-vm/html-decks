@@ -1,15 +1,20 @@
-"""Admin UI: browse folders, upload / replace / delete HTML decks, manage sharing.
+"""Admin UI: browse folders, manage decks, manage *multiple* share links.
 
 All endpoints require an authenticated admin session. The login flow
 itself lives in ``app.routers.auth``.
 
-Security highlights
--------------------
-* Every write endpoint requires ``get_current_admin``.
-* Uploaded files are validated by extension AND content-type AND size.
-* On-disk filenames are server-generated UUIDs, never user-provided.
-* Folder share URLs use unguessable tokens (``secrets.token_urlsafe``).
-* Folder passwords are bcrypt-hashed.
+Highlights
+----------
+* Folders carry a short ``uid`` and an optional ``purpose`` so the
+  operator can disambiguate folders that share a name and remember why
+  they exist.
+* A folder may have *many* share links. Each link has its own token,
+  optional bcrypt-hashed password, optional purpose, and is revoked
+  individually.
+* When a share-settings form fails validation (e.g. password
+  protection ticked but no password provided) we redirect the admin
+  back to the folder page with an inline ``?error=...`` flash, instead
+  of dumping a JSON error page.
 """
 
 from __future__ import annotations
@@ -28,16 +33,17 @@ from fastapi import (
 )
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.analytics import GAUnavailable, try_get_client
 from app.config import get_settings
 from app.database import get_db
 from app.dependencies import AdminPrincipal, get_current_admin
-from app.models import Deck, Folder
+from app.models import Deck, Folder, ShareLink
 from app.security import (
     ADMIN_COOKIE_NAME,
     generate_share_token,
+    generate_uid,
     hash_password,
     read_admin_token,
     safe_storage_filename,
@@ -51,13 +57,13 @@ templates = Jinja2Templates(directory="app/templates")
 ALLOWED_HTML_CONTENT_TYPES = {
     "text/html",
     "application/xhtml+xml",
-    "application/octet-stream",  # some browsers send this for .html
-    "",  # tolerate empty Content-Type from curl etc.
+    "application/octet-stream",  # browsers occasionally send this for .html
+    "",
 }
 
 
 # ----------------------------------------------------------------------
-# Auth-redirect helpers (HTML pages prefer redirect over 401)
+# Auth helper – HTML pages prefer a 303 redirect over a 401 JSON
 # ----------------------------------------------------------------------
 def _require_admin_or_redirect(request: Request) -> AdminPrincipal | RedirectResponse:
     token = request.cookies.get(ADMIN_COOKIE_NAME, "")
@@ -68,54 +74,86 @@ def _require_admin_or_redirect(request: Request) -> AdminPrincipal | RedirectRes
 
 
 # ----------------------------------------------------------------------
-# Dashboard / folder list
+# Slug + UID helpers
+# ----------------------------------------------------------------------
+def _unique_folder_uid(db: Session) -> str:
+    for _ in range(20):
+        uid = generate_uid()
+        if db.query(Folder).filter(Folder.uid == uid).one_or_none() is None:
+            return uid
+    raise RuntimeError("could not generate a unique folder uid")  # pragma: no cover
+
+
+def _unique_share_link_uid(db: Session) -> str:
+    for _ in range(20):
+        uid = generate_uid()
+        if db.query(ShareLink).filter(ShareLink.uid == uid).one_or_none() is None:
+            return uid
+    raise RuntimeError("could not generate a unique share-link uid")  # pragma: no cover
+
+
+def _unique_share_token(db: Session) -> str:
+    for _ in range(10):
+        tok = generate_share_token()
+        if db.query(ShareLink).filter(ShareLink.share_token == tok).one_or_none() is None:
+            return tok
+    raise RuntimeError("could not generate a unique share token")  # pragma: no cover
+
+
+# ----------------------------------------------------------------------
+# Dashboard
 # ----------------------------------------------------------------------
 @router.get("", response_class=HTMLResponse, name="admin_dashboard")
 def dashboard(request: Request, db: Session = Depends(get_db)):
     admin = _require_admin_or_redirect(request)
     if isinstance(admin, RedirectResponse):
         return admin
-    folders = db.query(Folder).order_by(Folder.name.asc()).all()
+    folders = db.query(Folder).order_by(Folder.created_at.desc()).all()
+    folder_rows = [
+        {
+            "folder": f,
+            "link_count": len(f.share_links),
+            "deck_count": len(f.decks),
+        }
+        for f in folders
+    ]
     return templates.TemplateResponse(
         request,
         "admin/dashboard.html",
         {
             "admin": admin,
-            "folders": folders,
-            "base_url": settings.app_base_url.rstrip("/"),
+            "folder_rows": folder_rows,
         },
     )
 
 
 # ----------------------------------------------------------------------
-# Create / delete folder
+# Folder CRUD
 # ----------------------------------------------------------------------
 @router.post("/folders", name="admin_create_folder")
 def create_folder(
     name: str = Form(...),
+    purpose: str | None = Form(default=None),
     db: Session = Depends(get_db),
     admin: AdminPrincipal = Depends(get_current_admin),
 ):
     name = (name or "").strip()
+    purpose = (purpose or "").strip() or None
     if not name:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Folder name is required")
     if len(name) > 120:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Folder name too long")
+    if purpose and len(purpose) > 1000:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Purpose too long")
 
-    base_slug = slugify(name)
-    slug = base_slug
-    counter = 1
-    while db.query(Folder).filter(Folder.slug == slug).one_or_none() is not None:
-        counter += 1
-        slug = f"{base_slug}-{counter}"
-
-    folder = Folder(name=name, slug=slug, is_shared=False)
+    folder = Folder(
+        uid=_unique_folder_uid(db),
+        name=name,
+        slug=slugify(name),
+        purpose=purpose,
+    )
     db.add(folder)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(status.HTTP_409_CONFLICT, "Folder slug already exists")
+    db.commit()
     db.refresh(folder)
     return RedirectResponse(
         url=f"/admin/folders/{folder.id}", status_code=status.HTTP_303_SEE_OTHER
@@ -144,13 +182,42 @@ def delete_folder(
     return RedirectResponse(url="/admin", status_code=status.HTTP_303_SEE_OTHER)
 
 
+@router.post("/folders/{folder_id}/update", name="admin_update_folder")
+def update_folder(
+    folder_id: int,
+    name: str = Form(...),
+    purpose: str | None = Form(default=None),
+    db: Session = Depends(get_db),
+    admin: AdminPrincipal = Depends(get_current_admin),
+):
+    folder = db.get(Folder, folder_id)
+    if folder is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Folder not found")
+    name = (name or "").strip()
+    if not name:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Folder name is required")
+    if len(name) > 120:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Folder name too long")
+    purpose = (purpose or "").strip() or None
+    if purpose and len(purpose) > 1000:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Purpose too long")
+    folder.name = name
+    folder.slug = slugify(name)
+    folder.purpose = purpose
+    db.commit()
+    return RedirectResponse(
+        url=f"/admin/folders/{folder.id}", status_code=status.HTTP_303_SEE_OTHER
+    )
+
+
 # ----------------------------------------------------------------------
-# Folder detail page (decks + share controls)
+# Folder detail (with share links table + decks list)
 # ----------------------------------------------------------------------
 @router.get("/folders/{folder_id}", response_class=HTMLResponse, name="admin_folder_detail")
 def folder_detail(
     folder_id: int,
     request: Request,
+    error: str | None = None,
     db: Session = Depends(get_db),
 ):
     admin = _require_admin_or_redirect(request)
@@ -160,9 +227,22 @@ def folder_detail(
     if folder is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Folder not found")
 
-    public_url = None
-    if folder.is_shared and folder.share_token:
-        public_url = f"{settings.app_base_url.rstrip('/')}/s/{folder.share_token}/"
+    base = settings.app_base_url.rstrip("/")
+    share_rows = [
+        {
+            "link": link,
+            "url": f"{base}/s/{link.share_token}/",
+        }
+        for link in folder.share_links
+    ]
+
+    # Map machine error codes -> human messages so we never bounce the
+    # admin to a JSON error page for routine validation problems.
+    error_messages = {
+        "password_required": "Please enter a password (or untick password protection).",
+        "password_too_short": "Password must be at least 4 characters.",
+        "purpose_too_long": "Purpose is too long (max 500 characters).",
+    }
 
     return templates.TemplateResponse(
         request,
@@ -171,95 +251,136 @@ def folder_detail(
             "admin": admin,
             "folder": folder,
             "decks": folder.decks,
-            "public_url": public_url,
+            "share_rows": share_rows,
             "max_upload_mb": settings.max_upload_mb,
+            "error_message": error_messages.get(error or ""),
         },
     )
 
 
 # ----------------------------------------------------------------------
-# Sharing controls
+# Share-link CRUD (multiple per folder)
 # ----------------------------------------------------------------------
-@router.post("/folders/{folder_id}/share", name="admin_update_share")
-def update_share(
+def _flash_error_redirect(folder_id: int, code: str) -> RedirectResponse:
+    return RedirectResponse(
+        url=f"/admin/folders/{folder_id}?error={code}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/folders/{folder_id}/links", name="admin_create_link")
+def create_share_link(
     folder_id: int,
-    is_shared: str | None = Form(default=None),
     has_password: str | None = Form(default=None),
     password: str | None = Form(default=None),
+    purpose: str | None = Form(default=None),
     db: Session = Depends(get_db),
     admin: AdminPrincipal = Depends(get_current_admin),
 ):
-    """Update sharing settings for a folder.
-
-    Form contract:
-      is_shared       -> 'on' if shared
-      has_password    -> 'on' if password protection is desired
-      password        -> the password (only if changing it; blank = keep)
-    """
     folder = db.get(Folder, folder_id)
     if folder is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Folder not found")
 
-    shared = bool(is_shared)
-    wants_password = bool(has_password)
+    purpose = (purpose or "").strip() or None
+    if purpose and len(purpose) > 500:
+        return _flash_error_redirect(folder_id, "purpose_too_long")
 
-    if shared:
-        if not folder.share_token:
-            folder.share_token = generate_share_token()
-        folder.is_shared = True
-    else:
-        # Stop sharing: rotate token (so old links die) and clear password.
-        folder.is_shared = False
-        folder.share_token = None
-        folder.password_hash = None
+    pwd_hash: str | None = None
+    if has_password:
+        pwd = (password or "").strip()
+        if not pwd:
+            return _flash_error_redirect(folder_id, "password_required")
+        if len(pwd) < 4:
+            return _flash_error_redirect(folder_id, "password_too_short")
+        pwd_hash = hash_password(pwd)
 
-    if shared:
-        if wants_password:
-            if password:  # set / change
-                if len(password) < 4:
-                    raise HTTPException(
-                        status.HTTP_400_BAD_REQUEST,
-                        "Password must be at least 4 characters",
-                    )
-                folder.password_hash = hash_password(password)
-            elif not folder.password_hash:
-                # User asked for a password but didn't provide one and
-                # there's nothing already saved.
-                raise HTTPException(
-                    status.HTTP_400_BAD_REQUEST,
-                    "Please provide a password (or uncheck password protection).",
-                )
-        else:
-            folder.password_hash = None
-
+    link = ShareLink(
+        folder_id=folder.id,
+        uid=_unique_share_link_uid(db),
+        share_token=_unique_share_token(db),
+        password_hash=pwd_hash,
+        purpose=purpose,
+        is_active=True,
+    )
+    db.add(link)
     db.commit()
     return RedirectResponse(
         url=f"/admin/folders/{folder.id}", status_code=status.HTTP_303_SEE_OTHER
     )
 
 
-@router.post("/folders/{folder_id}/rotate-link", name="admin_rotate_link")
-def rotate_share_link(
-    folder_id: int,
+@router.post("/links/{link_id}/delete", name="admin_delete_link")
+def delete_share_link(
+    link_id: int,
     db: Session = Depends(get_db),
     admin: AdminPrincipal = Depends(get_current_admin),
 ):
-    folder = db.get(Folder, folder_id)
-    if folder is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Folder not found")
-    if not folder.is_shared:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, "Folder is not shared, nothing to rotate"
-        )
-    folder.share_token = generate_share_token()
+    link = db.get(ShareLink, link_id)
+    if link is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Link not found")
+    folder_id = link.folder_id
+    db.delete(link)
     db.commit()
     return RedirectResponse(
-        url=f"/admin/folders/{folder.id}", status_code=status.HTTP_303_SEE_OTHER
+        url=f"/admin/folders/{folder_id}", status_code=status.HTTP_303_SEE_OTHER
+    )
+
+
+@router.post("/links/{link_id}/rotate", name="admin_rotate_link")
+def rotate_share_link(
+    link_id: int,
+    db: Session = Depends(get_db),
+    admin: AdminPrincipal = Depends(get_current_admin),
+):
+    link = db.get(ShareLink, link_id)
+    if link is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Link not found")
+    link.share_token = _unique_share_token(db)
+    db.commit()
+    return RedirectResponse(
+        url=f"/admin/folders/{link.folder_id}", status_code=status.HTTP_303_SEE_OTHER
+    )
+
+
+@router.post("/links/{link_id}/update", name="admin_update_link")
+def update_share_link(
+    link_id: int,
+    has_password: str | None = Form(default=None),
+    password: str | None = Form(default=None),
+    purpose: str | None = Form(default=None),
+    db: Session = Depends(get_db),
+    admin: AdminPrincipal = Depends(get_current_admin),
+):
+    link = db.get(ShareLink, link_id)
+    if link is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Link not found")
+
+    purpose = (purpose or "").strip() or None
+    if purpose and len(purpose) > 500:
+        return _flash_error_redirect(link.folder_id, "purpose_too_long")
+    link.purpose = purpose
+
+    if has_password:
+        pwd = (password or "").strip()
+        if pwd:
+            if len(pwd) < 4:
+                return _flash_error_redirect(link.folder_id, "password_too_short")
+            link.password_hash = hash_password(pwd)
+        elif not link.password_hash:
+            # User asked for a password but didn't provide one and nothing is saved.
+            return _flash_error_redirect(link.folder_id, "password_required")
+        # else: keep existing password
+    else:
+        link.password_hash = None
+
+    db.commit()
+    return RedirectResponse(
+        url=f"/admin/folders/{link.folder_id}", status_code=status.HTTP_303_SEE_OTHER
     )
 
 
 # ----------------------------------------------------------------------
-# Decks: upload / replace / delete
+# Decks: upload / replace / rename / delete
 # ----------------------------------------------------------------------
 def _validate_html_upload(file: UploadFile) -> None:
     if file.filename is None or not file.filename.strip():
@@ -277,7 +398,6 @@ def _validate_html_upload(file: UploadFile) -> None:
 
 
 def _save_upload(file: UploadFile, dest: Path) -> int:
-    """Stream the upload to ``dest``; enforce MAX_UPLOAD_BYTES; return byte count."""
     written = 0
     chunk_size = 64 * 1024
     max_bytes = settings.max_upload_bytes
@@ -318,7 +438,6 @@ def upload_deck(
 
     _validate_html_upload(file)
 
-    # Slug unique within folder
     base_slug = slugify(name)
     slug = base_slug
     counter = 1
@@ -372,7 +491,6 @@ def replace_deck(
     deck.size_bytes = size
     db.commit()
 
-    # Best-effort: remove the old file
     try:
         old_path.unlink(missing_ok=True)
     except OSError:
@@ -427,4 +545,74 @@ def delete_deck(
 
     return RedirectResponse(
         url=f"/admin/folders/{folder_id}", status_code=status.HTTP_303_SEE_OTHER
+    )
+
+
+# ----------------------------------------------------------------------
+# Analytics page (Google Analytics 4)
+# ----------------------------------------------------------------------
+@router.get("/analytics", response_class=HTMLResponse, name="admin_analytics")
+def analytics_overview(
+    request: Request,
+    days: int = 30,
+    link_uid: str | None = None,
+    db: Session = Depends(get_db),
+):
+    admin = _require_admin_or_redirect(request)
+    if isinstance(admin, RedirectResponse):
+        return admin
+
+    # Read settings fresh on each request so changes to GA_* env vars
+    # take effect on the next request without a process restart (handy
+    # for tests + dev iteration).
+    s = get_settings()
+    days = max(1, min(int(days or 30), 365))
+
+    link_index: dict[str, dict] = {}
+    for link in db.query(ShareLink).all():
+        link_index[link.uid] = {
+            "uid": link.uid,
+            "folder_name": link.folder.name if link.folder else "(deleted)",
+            "folder_uid": link.folder.uid if link.folder else "",
+            "purpose": link.purpose,
+            "created_at": link.created_at,
+        }
+
+    summaries: list = []
+    recent: list = []
+    error: str | None = None
+    enabled = s.ga_enabled_for_reporting
+
+    client = try_get_client() if enabled else None
+    if enabled and client is None:
+        error = (
+            "Google Analytics is configured but the client could not be "
+            "initialised. Check the server logs and ANALYTICS.md."
+        )
+    elif client is not None:
+        try:
+            summaries = client.per_link_summary(days=days)
+            recent = client.recent_opens(
+                share_link_uid=link_uid, days=days, limit=100
+            )
+        except GAUnavailable as e:
+            error = str(e)
+        except Exception as e:  # pragma: no cover - network errors etc.
+            error = f"GA query failed: {type(e).__name__}: {e}"
+
+    return templates.TemplateResponse(
+        request,
+        "admin/analytics.html",
+        {
+            "admin": admin,
+            "ga_injection_enabled": s.ga_enabled_for_injection,
+            "ga_reporting_enabled": enabled,
+            "ga_property_id": s.ga_property_id,
+            "days": days,
+            "selected_link_uid": link_uid,
+            "summaries": summaries,
+            "recent": recent,
+            "link_index": link_index,
+            "error": error,
+        },
     )

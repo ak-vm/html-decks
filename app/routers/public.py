@@ -6,16 +6,27 @@ URL structure
 * ``GET  /s/{share_token}/{deck_slug}``         -> render the HTML deck
 * ``POST /s/{share_token}/unlock``              -> submit folder password
 
+Resolution
+----------
+``share_token`` resolves to a ``ShareLink`` row (one of possibly many
+attached to a folder). The link's ``folder`` is what we actually
+display. Each link can revoke independently — deleting a link doesn't
+affect any sibling links on the same folder.
+
 Security
 --------
 * No database id ever appears in a public URL; we only use the
-  unguessable ``share_token``.
-* If the folder is not ``is_shared``, the URL 404s.
-* If the folder has a password and the visitor hasn't unlocked it, all
-  routes (including deck rendering) redirect to the password page.
+  unguessable per-link ``share_token``.
+* If the link is not active, the URL 404s.
+* If the link has a password and the visitor hasn't unlocked it, all
+  routes redirect to the password page.
 * Successful unlocks are remembered in a signed, HttpOnly cookie that
-  expires after ``FOLDER_UNLOCK_MINUTES``.
-* The password endpoint is rate-limited to slow brute force.
+  expires after ``FOLDER_UNLOCK_MINUTES`` and is scoped to ``/s``.
+* The password endpoint is rate-limited to slow brute-force.
+* When GA is configured we inject the gtag snippet into the served
+  deck HTML so the viewer's browser sends a ``deck_view`` event with
+  the share_token / folder_uid / share_link_uid / deck_slug
+  parameters.
 """
 
 from __future__ import annotations
@@ -25,9 +36,10 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
+from app.analytics import inject_ga_into_html, render_ga_snippet
 from app.config import get_settings
 from app.database import get_db
-from app.models import Deck, Folder
+from app.models import Deck, Folder, ShareLink
 from app.rate_limit import limiter
 from app.security import (
     UNLOCK_COOKIE_NAME,
@@ -41,16 +53,16 @@ router = APIRouter(prefix="/s", tags=["public"])
 templates = Jinja2Templates(directory="app/templates")
 
 
-def _get_shared_folder_or_404(db: Session, share_token: str) -> Folder:
-    folder = (
-        db.query(Folder)
-        .filter(Folder.share_token == share_token, Folder.is_shared.is_(True))
+def _get_active_link_or_404(db: Session, share_token: str) -> ShareLink:
+    link = (
+        db.query(ShareLink)
+        .filter(ShareLink.share_token == share_token, ShareLink.is_active.is_(True))
         .one_or_none()
     )
-    if folder is None:
+    if link is None:
         # Don't leak whether the token ever existed.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-    return folder
+    return link
 
 
 def _is_unlocked(request: Request, share_token: str) -> bool:
@@ -59,7 +71,7 @@ def _is_unlocked(request: Request, share_token: str) -> bool:
 
 
 def _set_unlocked(response, request: Request, share_token: str) -> None:
-    """Add ``share_token`` to the user's unlock cookie."""
+    """Append ``share_token`` to the user's unlock cookie."""
     existing = read_unlock_token(request.cookies.get(UNLOCK_COOKIE_NAME, ""))
     existing.add(share_token)
     response.set_cookie(
@@ -88,15 +100,14 @@ def unlock_form(
     error: str | None = None,
     db: Session = Depends(get_db),
 ):
-    folder = _get_shared_folder_or_404(db, share_token)
-    if not folder.is_password_protected:
-        # Nothing to unlock; send them in.
+    link = _get_active_link_or_404(db, share_token)
+    if not link.is_password_protected:
         return RedirectResponse(url=f"/s/{share_token}/", status_code=status.HTTP_303_SEE_OTHER)
     return templates.TemplateResponse(
         request,
         "public/password.html",
         {
-            "folder_name": folder.name,
+            "folder_name": link.folder.name if link.folder else "Shared folder",
             "share_token": share_token,
             "next": next or f"/s/{share_token}/",
             "error": error,
@@ -113,16 +124,16 @@ def unlock_submit(
     next: str = Form(default=""),
     db: Session = Depends(get_db),
 ):
-    folder = _get_shared_folder_or_404(db, share_token)
-    if not folder.is_password_protected:
+    link = _get_active_link_or_404(db, share_token)
+    if not link.is_password_protected:
         return RedirectResponse(url=f"/s/{share_token}/", status_code=status.HTTP_303_SEE_OTHER)
 
-    if not verify_password(password, folder.password_hash or ""):
+    if not verify_password(password, link.password_hash or ""):
         return templates.TemplateResponse(
             request,
             "public/password.html",
             {
-                "folder_name": folder.name,
+                "folder_name": link.folder.name if link.folder else "Shared folder",
                 "share_token": share_token,
                 "next": next or f"/s/{share_token}/",
                 "error": "Incorrect password.",
@@ -130,8 +141,6 @@ def unlock_submit(
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
 
-    # Constrain redirect target to this share's namespace to stop
-    # open-redirect attacks (?next=https://evil.com/...).
     redirect_to = next if next.startswith(f"/s/{share_token}/") else f"/s/{share_token}/"
     response = RedirectResponse(url=redirect_to, status_code=status.HTTP_303_SEE_OTHER)
     _set_unlocked(response, request, share_token)
@@ -148,12 +157,13 @@ def folder_index(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    folder = _get_shared_folder_or_404(db, share_token)
-    if folder.is_password_protected and not _is_unlocked(request, share_token):
+    link = _get_active_link_or_404(db, share_token)
+    if link.is_password_protected and not _is_unlocked(request, share_token):
         return RedirectResponse(
             url=f"/s/{share_token}/unlock?next=/s/{share_token}/",
             status_code=status.HTTP_303_SEE_OTHER,
         )
+    folder: Folder = link.folder
     return templates.TemplateResponse(
         request,
         "public/folder_index.html",
@@ -166,7 +176,7 @@ def folder_index(
 
 
 # ----------------------------------------------------------------------
-# Deck rendering
+# Deck rendering (with GA injection)
 # ----------------------------------------------------------------------
 @router.get("/{share_token}/{deck_slug}", name="public_deck")
 def render_deck(
@@ -175,12 +185,13 @@ def render_deck(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    folder = _get_shared_folder_or_404(db, share_token)
-    if folder.is_password_protected and not _is_unlocked(request, share_token):
+    link = _get_active_link_or_404(db, share_token)
+    if link.is_password_protected and not _is_unlocked(request, share_token):
         return RedirectResponse(
             url=f"/s/{share_token}/unlock?next=/s/{share_token}/{deck_slug}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
+    folder: Folder = link.folder
     deck = (
         db.query(Deck)
         .filter(Deck.folder_id == folder.id, Deck.slug == deck_slug)
@@ -190,7 +201,6 @@ def render_deck(
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Deck not found")
 
     file_path = (settings.decks_path / deck.filename).resolve()
-    # Defensive: never serve a file that escaped our managed dir.
     try:
         file_path.relative_to(settings.decks_path.resolve())
     except ValueError:
@@ -202,7 +212,15 @@ def render_deck(
     try:
         html = file_path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
-        # Fall back to bytes if the deck used a non-UTF8 encoding.
         html = file_path.read_bytes().decode("utf-8", errors="replace")
+
+    ga_snippet = render_ga_snippet(
+        share_token=share_token,
+        share_link_uid=link.uid,
+        folder_uid=folder.uid,
+        deck_slug=deck.slug,
+    )
+    if ga_snippet:
+        html = inject_ga_into_html(html, ga_snippet)
 
     return HTMLResponse(content=html, status_code=200)

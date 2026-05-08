@@ -79,11 +79,18 @@ def _validate_runtime_config() -> None:
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     """Apply a conservative set of security headers to every response.
 
+    For ``/admin/...`` paths we additionally send a strict Cache-Control
+    header so the browser does NOT keep an authenticated page in its
+    history / bfcache. Without this, after logging out the user could
+    hit the forward button and have the browser restore the cached
+    admin page (the cookie is gone server-side, but the cached HTML is
+    served from the browser memory cache → authentication bypass).
+
     Notes on the CSP for deck pages: deck HTML files are user-uploaded
     by the (trusted) admin and may include inline scripts/styles, so we
-    allow ``'unsafe-inline'`` for script/style. Network access from
-    decks is limited to ``'self'`` to reduce data-exfiltration risk.
-    Tighten this in your reverse proxy if you want stricter rules.
+    allow ``'unsafe-inline'`` for script/style. We also allow gtag
+    domains so the optional GA snippet works. Tighten this further in
+    your reverse proxy if you want stricter rules.
     """
 
     async def dispatch(self, request: Request, call_next):
@@ -100,14 +107,28 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
                 "Strict-Transport-Security",
                 "max-age=31536000; includeSubDomains",
             )
-        # Loose CSP so that uploaded decks (which may use inline JS/CSS)
-        # render correctly while still blocking cross-origin loads.
+
+        path = request.url.path
+        # No-store for the entire admin namespace AND the public
+        # password gate. This prevents browsers from showing a cached
+        # authenticated page after the cookie is invalidated (back/
+        # forward navigation, bfcache restore).
+        if path == "/" or path.startswith("/admin") or path.startswith("/s/"):
+            response.headers["Cache-Control"] = (
+                "no-store, no-cache, must-revalidate, private, max-age=0"
+            )
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+
+        # CSP allows gtag (Google Analytics) domains so the optional
+        # GA snippet injected into deck pages works without violations.
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; "
-            "img-src 'self' data: blob:; "
+            "img-src 'self' data: blob: https://www.googletagmanager.com https://www.google-analytics.com; "
             "style-src 'self' 'unsafe-inline'; "
-            "script-src 'self' 'unsafe-inline'; "
+            "script-src 'self' 'unsafe-inline' https://www.googletagmanager.com https://www.google-analytics.com; "
+            "connect-src 'self' https://www.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com; "
             "font-src 'self' data:; "
             "frame-ancestors 'self'; "
             "base-uri 'self'",

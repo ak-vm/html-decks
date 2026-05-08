@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
+
 from tests.conftest import (
     CONFIG,
     create_folder,
     deck_slug_of,
-    set_share,
-    share_token_of,
+    share_folder,
     upload_deck,
 )
 
@@ -21,7 +22,6 @@ def test_upload_deck_into_folder(admin_client):
     page = admin_client.get(f"/admin/folders/{fid}")
     assert page.status_code == 200
     assert CONFIG.sample_deck_name in page.text
-    # The deck page shows a size in KB
     assert "KB" in page.text
 
 
@@ -29,26 +29,18 @@ def test_replace_deck_changes_what_viewers_get(admin_client, client):
     fid = create_folder(admin_client, "Replaceable")
     upload_deck(admin_client, fid, "deck-a", CONFIG.sample_html)
 
-    # Make it shareable so we can actually fetch the deck via public API.
-    set_share(admin_client, fid, is_shared=True)
-    token = share_token_of(admin_client, fid)
+    token = share_folder(admin_client, fid)
     slug = deck_slug_of(admin_client, fid, "deck-a")
 
-    # Find deck id from rename form action — but easier: replace via the
-    # admin POST endpoint which keys off id. We need the deck id.
-    # Read the folder page and find the replace form action.
     page = admin_client.get(f"/admin/folders/{fid}").text
-    import re
     m = re.search(r"/admin/decks/(\d+)/replace", page)
     assert m, "could not find deck id on folder page"
     deck_id = int(m.group(1))
 
-    # Sanity: the original content is served.
     public = client.get(f"/s/{token}/{slug}")
     assert public.status_code == 200
     assert "Hello deck" in public.text
 
-    # Replace the file.
     resp = admin_client.post(
         f"/admin/decks/{deck_id}/replace",
         files={"file": ("new.html", CONFIG.replacement_html, "text/html")},
@@ -67,7 +59,6 @@ def test_rename_deck_changes_displayed_name(admin_client):
     upload_deck(admin_client, fid, "old-name", CONFIG.sample_html)
 
     page = admin_client.get(f"/admin/folders/{fid}").text
-    import re
     m = re.search(r"/admin/decks/(\d+)/rename", page)
     assert m
     deck_id = int(m.group(1))
@@ -82,7 +73,7 @@ def test_rename_deck_changes_displayed_name(admin_client):
     page2 = admin_client.get(f"/admin/folders/{fid}").text
     assert "Brand New Name" in page2
     # Slug stays the same (URL stability for already-shared links)
-    assert "old-name" in page2 or "<code>old-name</code>" in page2
+    assert "<code>old-name</code>" in page2
 
 
 def test_delete_deck_removes_it_from_folder(admin_client):
@@ -90,7 +81,6 @@ def test_delete_deck_removes_it_from_folder(admin_client):
     upload_deck(admin_client, fid, "to-delete", CONFIG.sample_html)
 
     page = admin_client.get(f"/admin/folders/{fid}").text
-    import re
     m = re.search(r"/admin/decks/(\d+)/delete", page)
     assert m
     deck_id = int(m.group(1))
@@ -104,24 +94,20 @@ def test_delete_deck_removes_it_from_folder(admin_client):
     assert "to-delete" not in after
 
 
-def test_deleting_folder_also_drops_its_decks(admin_client, client):
-    """The folder-delete endpoint should remove decks (and their files)
-    so subsequent share access 404s."""
+def test_deleting_folder_also_drops_its_decks_and_links(admin_client, client):
+    """folder-delete cascades to its decks AND its share links — the
+    public link must 404 afterwards."""
     fid = create_folder(admin_client, "Bye Folder")
     upload_deck(admin_client, fid, "doomed", CONFIG.sample_html)
-    set_share(admin_client, fid, is_shared=True)
-    token = share_token_of(admin_client, fid)
+    token = share_folder(admin_client, fid)
 
-    # Verify it works first
     assert client.get(f"/s/{token}/").status_code == 200
 
-    # Now nuke the folder
     resp = admin_client.post(
         f"/admin/folders/{fid}/delete", follow_redirects=False
     )
     assert resp.status_code == 303
 
-    # Public link must 404 now
     assert client.get(f"/s/{token}/").status_code == 404
 
 
@@ -188,6 +174,5 @@ def test_two_decks_same_name_get_unique_slugs(admin_client):
     upload_deck(admin_client, fid, "Same Name", CONFIG.replacement_html)
 
     page = admin_client.get(f"/admin/folders/{fid}").text
-    # Two distinct slugs visible
     assert "<code>same-name</code>" in page
     assert "<code>same-name-2</code>" in page

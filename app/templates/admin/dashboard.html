@@ -1,8 +1,9 @@
 {% extends "base.html" %}
 {% block title %}Folders &middot; html_decks{% endblock %}
 {% block topbar_right %}
+  <span class="muted">Signed in as <strong>{{ admin.username }}</strong></span>
+  <a class="btn link" href="/admin/analytics">Analytics</a>
   <form method="post" action="/admin/logout" class="inline">
-    <span class="muted">Signed in as <strong>{{ admin.username }}</strong></span>
     <button type="submit" class="btn link">Sign out</button>
   </form>
 {% endblock %}
@@ -10,45 +11,56 @@
 {% block content %}
 <section class="card">
   <h1>Folders</h1>
-  <p class="muted">Create a folder, upload HTML decks into it, and share it with a link (optionally password-protected).</p>
+  <p class="muted">Create a folder, upload HTML decks, then issue any number of independent share links per folder (each with its own optional password and purpose).</p>
 
-  <form method="post" action="/admin/folders" class="row">
-    <input type="text" name="name" placeholder="New folder name" required maxlength="120" />
-    <button type="submit" class="btn primary">Create folder</button>
+  <form method="post" action="/admin/folders" class="stack">
+    <label>
+      <span>New folder name</span>
+      <input type="text" name="name" placeholder="e.g. Q3 customer demos" required maxlength="120" />
+    </label>
+    <label>
+      <span>Purpose <small class="muted">(optional, why this folder exists)</small></span>
+      <input type="text" name="purpose" placeholder="e.g. Hand-picked decks for ACME" maxlength="1000" />
+    </label>
+    <div class="row">
+      <button type="submit" class="btn primary">Create folder</button>
+    </div>
   </form>
 </section>
 
 <section class="card">
-  {% if folders %}
+  {% if folder_rows %}
     <table class="grid">
       <thead>
         <tr>
           <th>Name</th>
+          <th>UID</th>
+          <th>Purpose</th>
           <th>Decks</th>
-          <th>Shared?</th>
-          <th>Password</th>
-          <th>Public link</th>
+          <th>Share links</th>
+          <th>Created (UTC)</th>
           <th></th>
         </tr>
       </thead>
       <tbody>
-      {% for f in folders %}
+      {% for row in folder_rows %}
+        {% set f = row.folder %}
         <tr>
-          <td><a href="/admin/folders/{{ f.id }}"><strong>{{ f.name }}</strong></a><br/>
-              <small class="muted">/{{ f.slug }}</small></td>
-          <td>{{ f.decks|length }}</td>
-          <td>{% if f.is_shared %}<span class="pill ok">Shared</span>{% else %}<span class="pill">Private</span>{% endif %}</td>
-          <td>{% if f.is_password_protected %}<span class="pill warn">Protected</span>{% else %}<span class="pill">None</span>{% endif %}</td>
+          <td><a href="/admin/folders/{{ f.id }}"><strong>{{ f.name }}</strong></a></td>
+          <td><code>{{ f.uid }}</code></td>
+          <td>{% if f.purpose %}<span class="muted">{{ f.purpose }}</span>{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+          <td>{{ row.deck_count }}</td>
           <td>
-            {% if f.is_shared and f.share_token %}
-              <code class="link">{{ base_url }}/s/{{ f.share_token }}/</code>
+            {% if row.link_count == 0 %}
+              <span class="pill">no links</span>
             {% else %}
-              <span class="muted">&mdash;</span>
+              <span class="pill ok">{{ row.link_count }} link{% if row.link_count != 1 %}s{% endif %}</span>
             {% endif %}
           </td>
+          <td><small class="muted">{{ f.created_at.strftime('%Y-%m-%d %H:%M') }}</small></td>
           <td>
             <form method="post" action="/admin/folders/{{ f.id }}/delete"
-                  onsubmit="return confirm('Delete folder “{{ f.name }}” and all its decks?');" class="inline">
+                  onsubmit="return confirm('Delete folder “{{ f.name }}” and all its decks + share links?');" class="inline">
               <button type="submit" class="btn danger small">Delete</button>
             </form>
           </td>

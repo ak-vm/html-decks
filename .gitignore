@@ -242,3 +242,9 @@ Thumbs.db
 
 # DB
 db/
+
+# credentials
+credentials/
+
+# Agent memory
+:memory:

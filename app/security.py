@@ -152,7 +152,17 @@ def read_unlock_token(token: str) -> set[str]:
 # Tokens / slugs / safe filenames
 # ----------------------------------------------------------------------
 def generate_share_token() -> str:
+    """Long unguessable token used in public share URLs."""
     return secrets.token_urlsafe(24)
+
+
+def generate_uid() -> str:
+    """Short, human-readable, URL-safe identifier shown in the admin UI.
+
+    Long enough that collisions are negligible at this scale (8 url-safe
+    chars => ~48 bits of entropy) but short enough to glance at.
+    """
+    return secrets.token_urlsafe(8).rstrip("-_")[:10]
 
 
 _slug_re = re.compile(r"[^a-z0-9]+")

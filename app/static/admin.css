@@ -142,3 +142,14 @@ code, .link {
 .deck-list li { padding: 10px 0; border-bottom: 1px solid var(--border); }
 .deck-list a { font-weight: 600; text-decoration: none; color: var(--primary); }
 .deck-list a:hover { text-decoration: underline; }
+
+.small { font-size: 12px; }
+details .edit-link {
+  margin-top: 8px;
+  padding: 10px;
+  background: #f9fafb;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+details > summary { cursor: pointer; }
+select { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: #fff; }

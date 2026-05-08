@@ -46,6 +46,14 @@ class Settings(BaseSettings):
     # --- Database ---
     database_url: str = Field(default="sqlite:///db/html_decks.sqlite")
 
+    # --- Google Analytics 4 (optional) ---
+    # If empty, no GA snippet is injected into served decks AND the
+    # admin Analytics page renders a "not configured" placeholder.
+    # See ANALYTICS.md for the full setup walkthrough.
+    ga_measurement_id: str = Field(default="")     # e.g. "G-XXXXXXXXXX"
+    ga_property_id: str = Field(default="")        # numeric, e.g. "123456789"
+    ga_credentials_file: str = Field(default="")   # path to service-account JSON
+
     # ----- Derived helpers -----
     @property
     def is_production(self) -> bool:
@@ -60,6 +68,19 @@ class Settings(BaseSettings):
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_mb * 1024 * 1024
+
+    @property
+    def ga_enabled_for_injection(self) -> bool:
+        """True if we should inject the gtag snippet into served decks."""
+        return bool(self.ga_measurement_id.strip())
+
+    @property
+    def ga_enabled_for_reporting(self) -> bool:
+        """True if the admin Analytics page can call the Data API."""
+        return bool(
+            self.ga_property_id.strip()
+            and self.ga_credentials_file.strip()
+        )
 
 
 @lru_cache(maxsize=1)

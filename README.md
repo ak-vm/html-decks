@@ -5,12 +5,17 @@ A small, self-hosted FastAPI app to organize and serve HTML decks
 passwords.
 
 - **Admin** (you) signs in, creates folders, uploads HTML files, and
-  toggles "share + password" per folder.
-- **Viewers** open the share link. If the folder has a password they
+  issues any number of independent share links per folder (each with
+  its own optional password and "purpose" note).
+- **Viewers** open a share link. If that link has a password they
   enter it once, and then they see the deck rendered as a normal HTML
   page.
 - **Storage** is local: SQLite (WAL mode) for metadata, and the
   filesystem for the HTML files. No S3, no external services.
+- **(Optional) Analytics** via Google Analytics 4 — a tiny gtag
+  snippet is injected into served decks; the admin can read totals
+  and recent activity per share-link in the **Analytics** page. See
+  [ANALYTICS.md](./ANALYTICS.md).
 
 ## Stack
 
@@ -30,13 +35,14 @@ passwords.
 │   ├── main.py           # FastAPI app factory + middleware
 │   ├── config.py         # pydantic-settings (.env)
 │   ├── database.py       # engine, WAL pragmas, get_db()
-│   ├── models.py         # Admin / Folder / Deck
-│   ├── security.py       # hashing, signed cookies, slugs, safe filenames
+│   ├── models.py         # Folder / Deck / ShareLink
+│   ├── security.py       # hashing, signed cookies, slugs, safe filenames, uid gen
+│   ├── analytics.py      # GA4 snippet renderer + Data API wrapper
 │   ├── dependencies.py   # FastAPI deps (current_admin)
 │   ├── routers/
 │   │   ├── auth.py       # /admin/login, /admin/logout
-│   │   ├── admin.py      # /admin/* (CRUD folders + decks, share toggle)
-│   │   └── public.py     # /s/{share_token}/* (viewer + password gate)
+│   │   ├── admin.py      # /admin/* (CRUD folders, decks, share-links, analytics)
+│   │   └── public.py     # /s/{share_token}/* (viewer + per-link password gate)
 │   ├── templates/        # admin UI + public password / index pages
 │   └── static/admin.css
 ├── scripts/
@@ -114,22 +120,29 @@ paste it into `.env`.
 ### Admin
 
 1. Visit `/admin/login`, sign in.
-2. Create a folder.
+2. Create a folder. Optionally add a `purpose` note ("Q3 customer
+   demos") so you can tell folders apart later. Folder *names* are
+   not unique; each folder also has a short UID shown in the listing.
 3. Upload an HTML file (a self-contained `.html` / `.htm`, max 25 MB
    by default - tunable via `MAX_UPLOAD_MB` in `.env`).
-4. On the folder page, tick "Make this folder shareable" and
-   optionally "Require a password to view". Save.
+4. Inside the folder page, click **Create share link**. Optionally
+   tick "Require a password" and add a per-link password and purpose
+   ("ACME demo, March 14"). You can issue as many share links as you
+   want for the same folder; each one has its own URL and password.
 5. Copy the public link shown (e.g.
-   `https://yourhost/s/abc123.../`) and share it.
-6. You can rotate the link at any time (invalidates the old one),
-   replace the HTML file in place, rename or delete decks.
+   `https://yourhost/s/abc123.../`) and send it to the audience.
+6. You can rotate any link at any time (invalidates the old URL),
+   delete a single link without affecting siblings, or change its
+   password / purpose.
 
 ### Viewer
 
 - Opens the share link.
-- If the folder has a password, they're prompted once. After that,
+- If that link has a password, they're prompted once. After that,
   a signed cookie keeps them unlocked for `FOLDER_UNLOCK_MINUTES`
-  (default 4 hours).
+  (default 4 hours). The unlock cookie is **per share-token**, so
+  unlocking link A does not grant access to link B even when both
+  point at the same folder.
 - Folder index lists every deck. Clicking one renders the HTML
   exactly as uploaded.
 
@@ -139,10 +152,12 @@ paste it into `.env`.
   `ADMIN_PASSWORD`). They are never written to the database. The app
   refuses to start in production if `SECRET_KEY` or `ADMIN_PASSWORD`
   is missing, weak, or still the example placeholder.
-- **Folder share passwords** ARE persisted (in the `folders` table)
-  and are bcrypt-hashed; plaintext is never stored.
+- **Per-link passwords** ARE persisted (in the `share_links` table)
+  and are bcrypt-hashed; plaintext is never stored. Each share link
+  has its own password — folders themselves no longer carry one.
 - **Public URLs** use random `secrets.token_urlsafe` share-tokens, not
-  database ids. Tokens can be rotated to revoke access.
+  database ids. Tokens can be rotated to revoke access for one
+  audience without touching others.
 - **Sessions** are stateless signed cookies (`itsdangerous`) with
   HttpOnly + SameSite=Lax. Set `COOKIE_SECURE=1` once the site is
   served over HTTPS - this also enables HSTS.
@@ -157,6 +172,21 @@ paste it into `.env`.
   generate a UUID filename and only keep the user's name as metadata.
 - **Path traversal**: deck files are looked up by db row, then we
   verify the resolved path stays under `data/decks/`.
+
+## Analytics (optional)
+
+The app does **not** store viewer events in its own database. If you
+want per-link tracking, set `GA_MEASUREMENT_ID` in `.env` and the
+public deck pages will load Google Analytics 4 with the share-token,
+share-link UID, folder UID and deck slug as custom event parameters.
+
+Optionally also set `GA_PROPERTY_ID` + `GA_CREDENTIALS_FILE` (a GCP
+service-account JSON granted Viewer role on the GA4 property) and the
+admin **Analytics** page will pull aggregates and recent activity
+from the GA4 Data API. GA4 deliberately does not expose viewer IPs;
+the closest geographic info available is country / region / city.
+
+The full setup walkthrough is in [ANALYTICS.md](./ANALYTICS.md).
 
 ## What about S3?
 

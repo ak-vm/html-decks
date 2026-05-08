@@ -28,6 +28,12 @@ slowapi==0.1.9
 # --- Dev / quality of life ---
 python-dotenv==1.0.1
 
+# --- Optional: Google Analytics 4 reporting (admin Analytics page) ---
+# If GA_PROPERTY_ID + GA_CREDENTIALS_FILE are set in .env we use this
+# SDK to query GA4 from the admin UI. Safe to leave installed even if
+# GA is never configured -- the import is deferred.
+google-analytics-data==0.18.16
+
 # --- Testing (API-boundary tests via FastAPI TestClient) ---
 pytest==8.3.4
 httpx==0.28.1

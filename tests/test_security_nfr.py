@@ -10,15 +10,13 @@ Covers:
 
 from __future__ import annotations
 
-import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from tests.conftest import (
     CONFIG,
     create_folder,
     deck_slug_of,
-    set_share,
-    share_token_of,
+    share_folder,
     upload_deck,
 )
 
@@ -38,7 +36,6 @@ def test_login_endpoint_is_rate_limited(client):
         last_status = resp.status_code
         if last_status == 429:
             break
-    # First few are definitely 401 …
     assert last_status in (401, 429)
 
     final = client.post(
@@ -53,8 +50,7 @@ def test_unlock_endpoint_is_rate_limited(admin_client, client):
     """Same 10/minute cap on /s/<token>/unlock so brute force is slow."""
     fid = create_folder(admin_client, "RateLimited")
     upload_deck(admin_client, fid, "deck-rl", CONFIG.sample_html)
-    set_share(admin_client, fid, is_shared=True, has_password=True, password=CONFIG.folder_password)
-    token = share_token_of(admin_client, fid)
+    token = share_folder(admin_client, fid, password=CONFIG.folder_password)
 
     statuses: list[int] = []
     for _ in range(11):
@@ -71,12 +67,9 @@ def test_unlock_endpoint_is_rate_limited(admin_client, client):
 # ============================ open-redirect defence ============================
 
 def test_unlock_next_param_cannot_redirect_off_share_namespace(admin_client, client):
-    """Submitting next=https://evil.example.com should be ignored;
-    we redirect to the safe folder index instead."""
     fid = create_folder(admin_client, "OpenRedirect")
     upload_deck(admin_client, fid, "deck-or", CONFIG.sample_html)
-    set_share(admin_client, fid, is_shared=True, has_password=True, password=CONFIG.folder_password)
-    token = share_token_of(admin_client, fid)
+    token = share_folder(admin_client, fid, password=CONFIG.folder_password)
 
     resp = client.post(
         f"/s/{token}/unlock",
@@ -88,12 +81,9 @@ def test_unlock_next_param_cannot_redirect_off_share_namespace(admin_client, cli
 
 
 def test_unlock_next_param_cannot_redirect_to_other_share(admin_client, client):
-    """next=/s/<other-token>/foo should also be rejected (must start
-    with the current share's prefix)."""
     fid = create_folder(admin_client, "Cross-share")
     upload_deck(admin_client, fid, "deck-cs", CONFIG.sample_html)
-    set_share(admin_client, fid, is_shared=True, has_password=True, password=CONFIG.folder_password)
-    token = share_token_of(admin_client, fid)
+    token = share_folder(admin_client, fid, password=CONFIG.folder_password)
 
     resp = client.post(
         f"/s/{token}/unlock",
@@ -107,16 +97,10 @@ def test_unlock_next_param_cannot_redirect_to_other_share(admin_client, client):
 # ============================ path traversal ============================
 
 def test_deck_slug_with_traversal_chars_returns_404(admin_client, client):
-    """Slugs are restricted ASCII; a traversal-looking slug must 404,
-    not serve any file."""
     fid = create_folder(admin_client, "Traversal")
     upload_deck(admin_client, fid, "safe-deck", CONFIG.sample_html)
-    set_share(admin_client, fid, is_shared=True)
-    token = share_token_of(admin_client, fid)
+    token = share_folder(admin_client, fid)
 
-    # Path traversal attempt within the share namespace.
-    # Note: TestClient/httpx will normalise some of these so we test
-    # the cases the router actually sees.
     for evil in [
         "..%2F..%2Fetc%2Fpasswd",
         "..-..-..",
@@ -136,16 +120,13 @@ def test_admin_cookie_path_is_root(client):
     )
     set_cookie = resp.headers.get("set-cookie", "")
     assert "Path=/" in set_cookie
-    # And NOT scoped to /admin only — admin checks happen on /admin/...
-    # but the cookie is path=/ so logout / static work too.
     assert "Path=/s" not in set_cookie
 
 
 def test_unlock_cookie_path_is_share_namespace(admin_client, client):
-    _fid = create_folder(admin_client, "Scope")
-    upload_deck(admin_client, _fid, "deck-sc", CONFIG.sample_html)
-    set_share(admin_client, _fid, is_shared=True, has_password=True, password=CONFIG.folder_password)
-    token = share_token_of(admin_client, _fid)
+    fid = create_folder(admin_client, "Scope")
+    upload_deck(admin_client, fid, "deck-sc", CONFIG.sample_html)
+    token = share_folder(admin_client, fid, password=CONFIG.folder_password)
 
     resp = client.post(
         f"/s/{token}/unlock",
@@ -160,17 +141,11 @@ def test_unlock_cookie_path_is_share_namespace(admin_client, client):
 # ============================ concurrent reads (NFR / WAL) ============================
 
 def test_concurrent_public_reads_do_not_deadlock(admin_client):
-    """The user asked for a local DB that's safe for multi-threaded
-    access. SQLite is in WAL mode, so many concurrent readers should
-    succeed. We exercise the public read path from many threads."""
     fid = create_folder(admin_client, "Concurrent")
     upload_deck(admin_client, fid, "deck-c", CONFIG.sample_html)
-    set_share(admin_client, fid, is_shared=True)
-    token = share_token_of(admin_client, fid)
+    token = share_folder(admin_client, fid)
     slug = deck_slug_of(admin_client, fid, "deck-c")
 
-    # Each worker uses its own TestClient instance to avoid sharing
-    # the underlying httpx state across threads.
     from fastapi.testclient import TestClient
     from app.main import app
 

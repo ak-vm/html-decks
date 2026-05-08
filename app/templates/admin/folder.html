@@ -1,8 +1,9 @@
 {% extends "base.html" %}
 {% block title %}{{ folder.name }} &middot; html_decks{% endblock %}
 {% block topbar_right %}
+  <span class="muted">Signed in as <strong>{{ admin.username }}</strong></span>
+  <a class="btn link" href="/admin/analytics">Analytics</a>
   <form method="post" action="/admin/logout" class="inline">
-    <span class="muted">Signed in as <strong>{{ admin.username }}</strong></span>
     <button type="submit" class="btn link">Sign out</button>
   </form>
 {% endblock %}
@@ -12,49 +13,135 @@
 
 <section class="card">
   <h1>{{ folder.name }}</h1>
-  <p class="muted">Slug: <code>{{ folder.slug }}</code></p>
+  <div class="row muted">
+    <span>UID: <code>{{ folder.uid }}</code></span>
+    <span>Created (UTC): <small>{{ folder.created_at.strftime('%Y-%m-%d %H:%M') }}</small></span>
+  </div>
 
-  <h2>Sharing</h2>
-  <form method="post" action="/admin/folders/{{ folder.id }}/share" class="stack">
-    <label class="checkbox">
-      <input type="checkbox" name="is_shared" {% if folder.is_shared %}checked{% endif %} />
-      <span>Make this folder shareable via a public link</span>
-    </label>
+  {% if error_message %}
+    <div class="alert error">{{ error_message }}</div>
+  {% endif %}
 
-    <label class="checkbox">
-      <input type="checkbox" name="has_password" {% if folder.is_password_protected %}checked{% endif %} />
-      <span>Require a password to view</span>
-    </label>
-
+  <h2>Folder details</h2>
+  <form method="post" action="/admin/folders/{{ folder.id }}/update" class="stack">
     <label>
-      <span>Password
-        {% if folder.is_password_protected %}
-          <small class="muted">(leave blank to keep current)</small>
-        {% endif %}
-      </span>
-      <input type="password" name="password" minlength="4" maxlength="128"
-             placeholder="{% if folder.is_password_protected %}•••••••• (saved){% else %}Set a password{% endif %}" />
+      <span>Name</span>
+      <input type="text" name="name" value="{{ folder.name }}" required maxlength="120" />
     </label>
-
+    <label>
+      <span>Purpose <small class="muted">(optional)</small></span>
+      <input type="text" name="purpose" value="{{ folder.purpose or '' }}" maxlength="1000" />
+    </label>
     <div class="row">
-      <button type="submit" class="btn primary">Save sharing settings</button>
+      <button type="submit" class="btn">Save folder</button>
     </div>
   </form>
+</section>
 
-  {% if folder.is_shared and public_url %}
-    <div class="alert info">
-      <div><strong>Public link:</strong></div>
-      <code class="link">{{ public_url }}</code>
-      {% if folder.is_password_protected %}
-        <div><small>Viewers will be prompted for the folder password.</small></div>
-      {% endif %}
-      <form method="post" action="/admin/folders/{{ folder.id }}/rotate-link"
-            onsubmit="return confirm('Rotating will invalidate the existing public link. Continue?');"
-            class="inline">
-        <button type="submit" class="btn small">Rotate link</button>
-      </form>
-    </div>
+<section class="card">
+  <h2>Share links</h2>
+  <p class="muted">Each link is independent — give one to each customer / audience. Revoking a link does not affect the others.</p>
+
+  {% if share_rows %}
+    <table class="grid">
+      <thead>
+        <tr>
+          <th>UID</th>
+          <th>Public URL</th>
+          <th>Password?</th>
+          <th>Purpose</th>
+          <th>Created (UTC)</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for row in share_rows %}
+        {% set link = row.link %}
+        <tr>
+          <td><code>{{ link.uid }}</code></td>
+          <td><code class="link">{{ row.url }}</code></td>
+          <td>
+            {% if link.is_password_protected %}
+              <span class="pill warn">Protected</span>
+            {% else %}
+              <span class="pill">Open</span>
+            {% endif %}
+          </td>
+          <td>{% if link.purpose %}{{ link.purpose }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+          <td><small class="muted">{{ link.created_at.strftime('%Y-%m-%d %H:%M') }}</small></td>
+          <td>
+            <details>
+              <summary class="btn small">Edit</summary>
+              <form method="post" action="/admin/links/{{ link.id }}/update" class="stack edit-link">
+                <label class="checkbox">
+                  <input type="checkbox" name="has_password" {% if link.is_password_protected %}checked{% endif %} />
+                  <span>Require a password</span>
+                </label>
+                <label>
+                  <span>Password
+                    {% if link.is_password_protected %}<small class="muted">(blank = keep)</small>{% endif %}
+                  </span>
+                  <input type="password" name="password" minlength="4" maxlength="128"
+                         placeholder="{% if link.is_password_protected %}•••••••• (saved){% else %}Set a password{% endif %}" />
+                </label>
+                <label>
+                  <span>Purpose <small class="muted">(optional)</small></span>
+                  <input type="text" name="purpose" value="{{ link.purpose or '' }}" maxlength="500" />
+                </label>
+                <div class="row">
+                  <button type="submit" class="btn small primary">Save</button>
+                </div>
+              </form>
+            </details>
+            <form method="post" action="/admin/links/{{ link.id }}/rotate"
+                  onsubmit="return confirm('Rotating will invalidate the existing public link. Continue?');" class="inline">
+              <button type="submit" class="btn small">Rotate</button>
+            </form>
+            <form method="post" action="/admin/links/{{ link.id }}/delete"
+                  onsubmit="return confirm('Delete this share link? Anyone holding it will get a 404.');" class="inline">
+              <button type="submit" class="btn danger small">Delete</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">No share links yet for this folder.</p>
   {% endif %}
+
+  <h3>Create a new share link</h3>
+  <form method="post" action="/admin/folders/{{ folder.id }}/links" class="stack">
+    <label class="checkbox">
+      <input type="checkbox" name="has_password" id="new_has_pwd" />
+      <span>Require a password to view</span>
+    </label>
+    <label>
+      <span>Password</span>
+      <input type="password" name="password" id="new_pwd" minlength="4" maxlength="128"
+             required disabled placeholder="At least 4 characters" />
+    </label>
+    <label>
+      <span>Purpose <small class="muted">(optional, e.g. "ACME demo, March 14")</small></span>
+      <input type="text" name="purpose" maxlength="500" />
+    </label>
+    <div class="row">
+      <button type="submit" class="btn primary">Create share link</button>
+    </div>
+  </form>
+  <script>
+    (function () {
+      var cb = document.getElementById('new_has_pwd');
+      var pwd = document.getElementById('new_pwd');
+      function sync() {
+        pwd.disabled = !cb.checked;
+        pwd.required = cb.checked;
+        if (!cb.checked) pwd.value = '';
+      }
+      cb.addEventListener('change', sync);
+      sync();
+    })();
+  </script>
 </section>
 
 <section class="card">
@@ -100,9 +187,6 @@
                   onsubmit="return confirm('Delete deck “{{ d.name }}”?');" class="inline">
               <button type="submit" class="btn danger small">Delete</button>
             </form>
-            {% if folder.is_shared and folder.share_token %}
-              <a class="btn small" target="_blank" rel="noopener" href="/s/{{ folder.share_token }}/{{ d.slug }}">Open</a>
-            {% endif %}
           </td>
         </tr>
       {% endfor %}
