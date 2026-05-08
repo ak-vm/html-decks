@@ -21,7 +21,7 @@ YELLOW := \033[0;33m
 GREY := \033[0;90m
 RESET := \033[0m
 
-.PHONY: env install_deps init_db setup clean-setup run run-prod test clean help ensure_env_file
+.PHONY: env install_deps init_db setup clean-setup run run-prod test clean help ensure_env_file ga-oauth-login
 
 help:
 	@echo ""
@@ -35,6 +35,7 @@ help:
 	@echo "  $(YELLOW)make init_db$(RESET)       Create SQLite DB + tables (idempotent)"
 	@echo "  $(YELLOW)make clean$(RESET)         Remove the conda env and local caches"
 	@echo "  $(YELLOW)make clean-setup$(RESET)   clean + setup"
+	@echo "  $(YELLOW)make ga-oauth-login$(RESET) Run the one-time GA4 OAuth consent (Desktop-app flow) on your laptop"
 	@echo ""
 	@echo "$(GREY)To change host/port/workers: edit .env (APP_HOST, APP_PORT, WEB_CONCURRENCY, UVICORN_THREADS).$(RESET)"
 	@echo ""
@@ -146,6 +147,25 @@ test:
 		pytest -v; \
 	else \
 		conda run -n $(ENV_NAME) --no-capture-output pytest -v; \
+	fi
+	@echo "$(GREY)--------------------------------done--------------------------------$(RESET)"
+
+# Run this on YOUR LAPTOP (not the prod server). It opens a browser tab,
+# you sign in with the Google account that has access to the GA4
+# property, and the resulting refresh token is written to
+# GA_OAUTH_TOKEN_FILE in .env (default: data/ga_oauth_token.json).
+# Copy that file to the production server when done.
+ga-oauth-login: ensure_env_file
+	@echo "$(GREY)----------------------------ga-oauth-login----------------------------$(RESET)"
+	@echo "$(GREEN)One-time Google Analytics OAuth consent$(RESET)"
+	@echo "$(YELLOW)  Make sure GA_OAUTH_CLIENT_ID + GA_OAUTH_CLIENT_SECRET are set in .env$(RESET)"
+	@echo "$(YELLOW)  A browser tab will open for you to sign in.$(RESET)"
+	@echo ""
+	@set -a; . ./.env; set +a; \
+	if [ -n "$$CONDA_DEFAULT_ENV" ]; then \
+		python -m scripts.ga_oauth_login; \
+	else \
+		conda run -n $(ENV_NAME) --no-capture-output python -m scripts.ga_oauth_login; \
 	fi
 	@echo "$(GREY)--------------------------------done--------------------------------$(RESET)"
 

@@ -9,7 +9,8 @@ There are two **independent** capabilities, each toggled by env vars:
 | Capability | Env vars | What it does |
 |---|---|---|
 | **Snippet injection** | `GA_MEASUREMENT_ID` | When the public deck route renders an HTML deck, we inject the GA4 `gtag.js` loader and a `deck_view` event with custom parameters identifying the share link. |
-| **Reporting (admin UI)** | `GA_PROPERTY_ID`, `GA_CREDENTIALS_FILE` | The admin **Analytics** page calls the GA4 Data API server-side to show totals + recent activity per share link. |
+| **Reporting (admin UI) — option A: service account** | `GA_PROPERTY_ID`, `GA_CREDENTIALS_FILE` | The admin **Analytics** page calls the GA4 Data API server-side using a GCP service-account key. Best when the GA4 property allows you to add the service-account email under Property Access. |
+| **Reporting (admin UI) — option B: OAuth Client ID (Desktop)** | `GA_PROPERTY_ID`, `GA_OAUTH_CLIENT_ID`, `GA_OAUTH_CLIENT_SECRET`, `GA_OAUTH_TOKEN_FILE` | Same admin page, but authenticates as **the operator's own Google identity** instead of a service account. Use this when the property won't accept the service-account email (typical for personal-account GA properties: Domain Restricted Sharing, etc.). One-time consent on your laptop produces a refresh-token file you ship to the server. |
 
 You can enable injection-only (cheapest) and read your numbers
 directly in the GA4 web UI; or enable both and stay in the
@@ -87,13 +88,18 @@ dimensions.
 Skip this section if you only want to read your numbers in the GA4 web
 UI. Do this section if you want the in-app **Analytics** page to work.
 
-### 3a. Find your numeric Property ID
+You have **two interchangeable** authentication paths. The FastAPI
+server uses whichever you've configured (OAuth wins if both are set,
+since OAuth is what you fall back to when service-account access
+isn't possible).
+
+### 3a. Find your numeric Property ID (both paths)
 
 1. **Admin** → **Property settings**.
 2. Copy **Property ID** (a 9-digit number, e.g. `123456789`). This is
    not the `G-...` Measurement ID.
 
-### 3b. Create a GCP service account
+### Option A: Create a GCP service account
 
 The Data API authenticates with Google Cloud service-account
 credentials.
@@ -112,7 +118,7 @@ credentials.
    `/etc/html_decks/ga-credentials.json`, with mode `600` and owned
    by the html_decks service user.
 
-### 3c. Grant the service account read access to the property
+#### 3a-1. Grant the service account read access to the property
 
 1. In GA4: **Admin** → **Property access management** (or
    **Account access management** if you prefer broader scope).
@@ -126,25 +132,102 @@ You need to add the Customer ID to the allowed values for that constraint:
 - Go to the Organization Policies page in Google Cloud Console.
 - Filter for Domain Restricted Sharing (iam.allowedPolicyMemberDomains).
 - Click Manage Policy.
-- If it's inheriting from a parent, select Override parent's policy. 
+- If it's inheriting from a parent, select Override parent's policy.
 - Select Merge parent's policy.
 - Click Add a rule and set Policy values to Custom.
 - In the Custom values field, enter your Customer ID (e.g., C0123abcd). (You can find the Customer ID in the admin.google.com workspace settings)
 - Click Set Policy. It may take up to 7–10 minutes for this change to propagate
 
+If you are NOT a Google Workspace admin (or the GA4 property is on a
+personal Gmail account), updating the Organization Policy isn't
+practical — use **Option B** below instead.
+
+### Option B: OAuth Client ID (Desktop app) — operator-as-self
+
+This authenticates the FastAPI server as **your own Google identity**
+once via a one-time consent on your laptop. After that, the server
+keeps a refresh token and talks to GA4 server-to-server (no further
+browser interaction, no consent screen for end-users).
+
+1. Cloud Console (any project, even the same one used for Option A):
+   **APIs & Services** → **Library** → enable
+   **Google Analytics Data API**.
+2. **APIs & Services** → **OAuth consent screen**
+   - User type: **External**.
+   - App name, support email, developer email — fill in.
+   - **Scopes** → **Add or remove scopes** → tick
+     `https://www.googleapis.com/auth/analytics.readonly`. Save.
+   - Under **Test users**, add the email addresses of the operator(s)
+     who will run `make ga-oauth-login`. (Test mode is fine for an
+     internal tool — no need to publish the consent screen.)
+3. **APIs & Services** → **Credentials** → **Create credentials** →
+   **OAuth client ID**.
+   - Application type: **Desktop app**.
+   - Name: `html-decks-cli`.
+   - Click **Create**. Copy the **Client ID** and **Client secret**.
+4. *No GA4 property change required* — your own Google account is
+   already trusted by the property by virtue of having been added to
+   it. That is precisely why this path works when service-account
+   email rejection blocks Option A.
+
+Then, **on your laptop** (NOT the prod server):
+
+```bash
+# 1. Add the OAuth env vars to .env (this is your laptop's .env)
+GA_PROPERTY_ID=123456789
+GA_OAUTH_CLIENT_ID=<copied client ID>.apps.googleusercontent.com
+GA_OAUTH_CLIENT_SECRET=<copied client secret>
+GA_OAUTH_TOKEN_FILE=credentials/ga_oauth_token.json
+
+# 2. Run the consent flow. A browser tab opens; sign in with the
+#    Google account that has access to the GA4 property.
+make ga-oauth-login
+# (or:  python -m scripts.ga_oauth_login )
+# NOTE: OPEN THE CONSENT SCREEN IN CHROME (Safari has HTTP/HTTPS ISSUES)
+
+# 3. The token is saved at GA_OAUTH_TOKEN_FILE.
+ls -l data/ga_oauth_token.json
+
+# 4. Copy it to the production server, mode 0600, same path:
+scp data/ga_oauth_token.json prod:/etc/html_decks/ga_oauth_token.json
+ssh prod "chmod 600 /etc/html_decks/ga_oauth_token.json"
+
+# 5. On the server, point GA_OAUTH_TOKEN_FILE at the copied file:
+GA_OAUTH_TOKEN_FILE=/etc/html_decks/ga_oauth_token.json
+```
+
+The token JSON contains a long-lived refresh token. The
+`google-auth` SDK on the server transparently swaps it for fresh
+1-hour access tokens whenever needed. You only re-run
+`make ga-oauth-login` if:
+
+* you rotate the OAuth client secret in Cloud Console;
+* you revoke access at <https://myaccount.google.com/permissions>;
+* the refresh token is unused for 6+ months (Google's idle expiry).
+
 ---
 
 ## 4. Wire the env vars
 
-In `.env` (production) or your local dev `.env`:
+In `.env` (production):
 
 ```dotenv
 # Snippet injection (any GA4 property)
 GA_MEASUREMENT_ID=G-XXXXXXXXXX
 
-# Reporting API (optional, requires service account)
+# Reporting API: numeric property ID (required for both options)
 GA_PROPERTY_ID=123456789
+
+# --- Pick exactly one of the two reporting credentials paths ---
+
+# Option A: service account
 GA_CREDENTIALS_FILE=/etc/html_decks/ga-credentials.json
+
+# Option B: OAuth Client ID (Desktop app); the token file is the
+# refresh-token JSON you produced with `make ga-oauth-login`.
+GA_OAUTH_CLIENT_ID=
+GA_OAUTH_CLIENT_SECRET=
+GA_OAUTH_TOKEN_FILE=/etc/html_decks/ga_oauth_token.json
 ```
 
 Restart the app (`make run` or `make run-prod`).
@@ -168,7 +251,11 @@ Restart the app (`make run` or `make run-prod`).
 ### Reporting in admin
 
 1. Hit `https://your-host/admin/analytics`.
-2. Both pills should read **enabled**.
+2. The Reporting pill should read **enabled** with either
+   "via service account" (Option A) or "via OAuth user credentials"
+   (Option B). If you see the **pending** pill, the OAuth env vars
+   are set but the token file is missing — finish the
+   `make ga-oauth-login` step.
 3. The "Aggregate per share link" table populates after at least one
    event has been received and processed by GA4 (allow a few minutes
    on first setup).
@@ -200,9 +287,12 @@ includes the masked IP and full geo fields.
 | Symptom                                                      | Cause / fix |
 |--------------------------------------------------------------|-------------|
 | `Snippet injection: disabled` even though `GA_MEASUREMENT_ID` is set | The app didn't reload the env file. Restart with `make run-prod`. |
-| `Reporting API: disabled` shown                              | `GA_PROPERTY_ID` and/or `GA_CREDENTIALS_FILE` empty in `.env`. |
-| `403 PERMISSION_DENIED ... Analytics Data API`               | The service account email is not added under GA4 **Property access management** (step 3c). |
+| `Reporting API: disabled` shown                              | `GA_PROPERTY_ID` is empty, OR neither Option A (`GA_CREDENTIALS_FILE`) nor Option B (`GA_OAUTH_CLIENT_ID` + `GA_OAUTH_CLIENT_SECRET`) is set. |
+| `Reporting API: pending` shown                               | Option B env vars are set but the refresh-token file is missing on the server. Run `make ga-oauth-login` on your laptop and copy the resulting `GA_OAUTH_TOKEN_FILE` to the server. |
+| `403 PERMISSION_DENIED ... Analytics Data API`               | (Option A) The service account email is not added under GA4 **Property access management**. (Option B) Your own Google account is not a Viewer/Editor on the GA4 property. |
 | `404 google.api_core.exceptions.NotFound: 404 Property ...`  | `GA_PROPERTY_ID` is wrong. It's the *numeric* ID under Admin → Property settings, not the `G-...` measurement ID. |
-| `cannot find file: /etc/html_decks/ga-credentials.json`      | Path or permissions wrong; ensure the service user can read the file. |
+| `cannot find file: /etc/html_decks/ga-credentials.json`      | (Option A) Path or permissions wrong; ensure the service user can read the file. |
+| `No cached OAuth token at ...`                               | (Option B) You haven't run `make ga-oauth-login` on a machine with a browser, or the token wasn't copied to the server. |
+| Re-running `make ga-oauth-login` doesn't return a refresh token | Google has cached your previous consent. Visit <https://myaccount.google.com/permissions>, revoke `html-decks-cli`, and re-run. |
 | Aggregates table is empty even though events show in GA4 UI  | Custom dimensions (step 2) not registered yet, OR you registered them less than ~24h ago. |
 | Browser CSP blocks `googletagmanager.com`                    | Already allowed in `app/main.py SecurityHeadersMiddleware`. If you reverse-proxy, ensure your proxy doesn't override the CSP header. |

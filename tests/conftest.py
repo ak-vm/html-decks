@@ -59,6 +59,9 @@ os.environ["FOLDER_UNLOCK_MINUTES"] = "60"
 os.environ["GA_MEASUREMENT_ID"] = ""
 os.environ["GA_PROPERTY_ID"] = ""
 os.environ["GA_CREDENTIALS_FILE"] = ""
+os.environ["GA_OAUTH_CLIENT_ID"] = ""
+os.environ["GA_OAUTH_CLIENT_SECRET"] = ""
+os.environ["GA_OAUTH_TOKEN_FILE"] = str(_TEST_TMP / "ga_oauth_token.json")
 
 # Note: pydantic-settings gives env vars higher priority than the
 # local .env file, so the values above always win even if a developer

@@ -35,7 +35,13 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
-from app.analytics import GAUnavailable, try_get_client
+from app.analytics import (
+    DEFAULT_PAGE_SIZE,
+    GAUnavailable,
+    PaginatedSummaries,
+    RECENT_OPENS_HARD_CAP,
+    try_get_client,
+)
 from app.config import get_settings
 from app.database import get_db
 from app.dependencies import AdminPrincipal, get_current_admin
@@ -551,10 +557,30 @@ def delete_deck(
 # ----------------------------------------------------------------------
 # Analytics page (Google Analytics 4)
 # ----------------------------------------------------------------------
+_ALLOWED_PERIODS = ("7", "14", "30", "60", "90", "180", "365", "all")
+
+
+def _normalize_period(period: str | None, days: int | None) -> str:
+    """Pick a canonical period string from either ``?period=`` or
+    legacy ``?days=`` query params. Falls back to "30"."""
+    if period and period.strip().lower() in _ALLOWED_PERIODS:
+        return period.strip().lower()
+    if days is not None:
+        try:
+            d = int(days)
+            if d > 0:
+                return str(min(d, 365))
+        except (TypeError, ValueError):
+            pass
+    return "30"
+
+
 @router.get("/analytics", response_class=HTMLResponse, name="admin_analytics")
 def analytics_overview(
     request: Request,
-    days: int = 30,
+    period: str | None = None,
+    days: int | None = None,  # legacy alias kept for bookmarked URLs
+    page: int = 1,
     link_uid: str | None = None,
     db: Session = Depends(get_db),
 ):
@@ -566,7 +592,8 @@ def analytics_overview(
     # take effect on the next request without a process restart (handy
     # for tests + dev iteration).
     s = get_settings()
-    days = max(1, min(int(days or 30), 365))
+    period_norm = _normalize_period(period, days)
+    page_num = max(1, int(page or 1))
 
     link_index: dict[str, dict] = {}
     for link in db.query(ShareLink).all():
@@ -578,27 +605,53 @@ def analytics_overview(
             "created_at": link.created_at,
         }
 
-    summaries: list = []
+    summaries_page: PaginatedSummaries | None = None
     recent: list = []
     error: str | None = None
     enabled = s.ga_enabled_for_reporting
+    # If only OAuth is configured but the operator hasn't run the
+    # local consent CLI yet, we don't try the API call (that would
+    # just produce a confusing error). Instead the template prompts
+    # them to run scripts/ga_oauth_login.py.
+    can_call_api = enabled and (
+        s.ga_service_account_configured or s.ga_oauth_token_present()
+    )
 
-    client = try_get_client() if enabled else None
-    if enabled and client is None:
+    client = try_get_client() if can_call_api else None
+    if can_call_api and client is None:
         error = (
             "Google Analytics is configured but the client could not be "
             "initialised. Check the server logs and ANALYTICS.md."
         )
     elif client is not None:
         try:
-            summaries = client.per_link_summary(days=days)
+            summaries_page = client.per_link_summary(
+                period=period_norm,
+                link_uid=link_uid,
+                page=page_num,
+                page_size=DEFAULT_PAGE_SIZE,
+            )
             recent = client.recent_opens(
-                share_link_uid=link_uid, days=days, limit=100
+                share_link_uid=link_uid,
+                period=period_norm,
+                limit=RECENT_OPENS_HARD_CAP,
             )
         except GAUnavailable as e:
             error = str(e)
         except Exception as e:  # pragma: no cover - network errors etc.
             error = f"GA query failed: {type(e).__name__}: {e}"
+
+    # Connection-mode for the template (OAuth via local CLI script,
+    # or service account, or nothing yet).
+    oauth_token_present = s.ga_oauth_configured and s.ga_oauth_token_present()
+    if oauth_token_present:
+        connection_mode = "oauth"
+    elif s.ga_service_account_configured:
+        connection_mode = "service_account"
+    elif s.ga_oauth_configured:
+        connection_mode = "oauth_pending"
+    else:
+        connection_mode = "none"
 
     return templates.TemplateResponse(
         request,
@@ -608,10 +661,18 @@ def analytics_overview(
             "ga_injection_enabled": s.ga_enabled_for_injection,
             "ga_reporting_enabled": enabled,
             "ga_property_id": s.ga_property_id,
-            "days": days,
+            "ga_oauth_configured": s.ga_oauth_configured,
+            "ga_oauth_token_present": oauth_token_present,
+            "ga_oauth_token_path": s.ga_oauth_token_file,
+            "ga_service_account_configured": s.ga_service_account_configured,
+            "connection_mode": connection_mode,
+            "period": period_norm,
+            "period_options": _ALLOWED_PERIODS,
             "selected_link_uid": link_uid,
-            "summaries": summaries,
+            "summaries_page": summaries_page,
+            "summaries": summaries_page.rows if summaries_page else [],
             "recent": recent,
+            "recent_cap": RECENT_OPENS_HARD_CAP,
             "link_index": link_index,
             "error": error,
         },

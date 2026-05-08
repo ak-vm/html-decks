@@ -52,7 +52,21 @@ class Settings(BaseSettings):
     # See ANALYTICS.md for the full setup walkthrough.
     ga_measurement_id: str = Field(default="")     # e.g. "G-XXXXXXXXXX"
     ga_property_id: str = Field(default="")        # numeric, e.g. "123456789"
+
+    # Reporting-credentials option A: GCP service-account JSON.
+    # Use this when the GA4 property accepts the service-account
+    # email under its access management.
     ga_credentials_file: str = Field(default="")   # path to service-account JSON
+
+    # Reporting-credentials option B: OAuth 2.0 user credentials.
+    # Use this when the GA4 property is owned by a personal Google
+    # account that won't accept a service-account email (common when
+    # the property is not on a Google Workspace domain). The admin
+    # one-clicks "Connect Google Analytics" and consents with their
+    # own Google identity; we cache the refresh token.
+    ga_oauth_client_id: str = Field(default="")
+    ga_oauth_client_secret: str = Field(default="")
+    ga_oauth_token_file: str = Field(default="data/ga_oauth_token.json")
 
     # ----- Derived helpers -----
     @property
@@ -75,12 +89,37 @@ class Settings(BaseSettings):
         return bool(self.ga_measurement_id.strip())
 
     @property
-    def ga_enabled_for_reporting(self) -> bool:
-        """True if the admin Analytics page can call the Data API."""
+    def ga_oauth_configured(self) -> bool:
+        """True if the OAuth client_id+secret are present (token file
+        may or may not exist yet — that's a runtime check)."""
         return bool(
-            self.ga_property_id.strip()
-            and self.ga_credentials_file.strip()
+            self.ga_oauth_client_id.strip()
+            and self.ga_oauth_client_secret.strip()
         )
+
+    @property
+    def ga_service_account_configured(self) -> bool:
+        return bool(self.ga_credentials_file.strip())
+
+    @property
+    def ga_enabled_for_reporting(self) -> bool:
+        """True if the admin Analytics page has SOME credentials path
+        defined (service account OR OAuth client). The OAuth path
+        also needs a saved refresh token to actually work — that's
+        checked separately in :func:`ga_oauth_token_present`."""
+        if not self.ga_property_id.strip():
+            return False
+        return self.ga_service_account_configured or self.ga_oauth_configured
+
+    def ga_oauth_token_present(self) -> bool:
+        """True if a cached OAuth refresh token file exists on disk.
+
+        This is a method (not a property) so callers know it touches
+        the filesystem.
+        """
+        from pathlib import Path
+        path = self.ga_oauth_token_file.strip()
+        return bool(path) and Path(path).is_file()
 
 
 @lru_cache(maxsize=1)

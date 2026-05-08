@@ -14,8 +14,31 @@
   <p class="muted">Per-share-link viewing data, sourced from Google Analytics 4. See <code>ANALYTICS.md</code> for setup.</p>
 
   <ul class="muted small">
-    <li>Snippet injection: {% if ga_injection_enabled %}<span class="pill ok">enabled</span>{% else %}<span class="pill warn">disabled (set GA_MEASUREMENT_ID)</span>{% endif %}</li>
-    <li>Reporting API: {% if ga_reporting_enabled %}<span class="pill ok">enabled</span> (property <code>{{ ga_property_id }}</code>){% else %}<span class="pill warn">disabled (set GA_PROPERTY_ID + GA_CREDENTIALS_FILE)</span>{% endif %}</li>
+    <li>Snippet injection:
+      {% if ga_injection_enabled %}
+        <span class="pill ok">enabled</span>
+      {% else %}
+        <span class="pill warn">disabled (set GA_MEASUREMENT_ID)</span>
+      {% endif %}
+    </li>
+    <li>Reporting API:
+      {% if connection_mode == "service_account" %}
+        <span class="pill ok">enabled</span> via <strong>service account</strong>
+        (property <code>{{ ga_property_id }}</code>)
+      {% elif connection_mode == "oauth" %}
+        <span class="pill ok">enabled</span> via <strong>OAuth user credentials</strong>
+        (property <code>{{ ga_property_id }}</code>,
+         token at <code>{{ ga_oauth_token_path }}</code>)
+      {% elif connection_mode == "oauth_pending" %}
+        <span class="pill warn">pending</span> &mdash; OAuth client is configured but no token file yet.
+        Run <code>make ga-oauth-login</code> on your laptop, then copy the resulting
+        <code>{{ ga_oauth_token_path }}</code> to this server.
+      {% else %}
+        <span class="pill warn">disabled</span> &mdash; set <code>GA_PROPERTY_ID</code>
+        and EITHER <code>GA_CREDENTIALS_FILE</code> (service account) OR
+        <code>GA_OAUTH_CLIENT_ID</code>+<code>GA_OAUTH_CLIENT_SECRET</code> (OAuth).
+      {% endif %}
+    </li>
     <li><strong>Note:</strong> GA4 does not expose individual viewer IPs. The closest geographic resolution is country / region / city.</li>
   </ul>
 
@@ -24,21 +47,83 @@
   {% endif %}
 </section>
 
-{% if ga_reporting_enabled and not error %}
+{% if connection_mode == "oauth_pending" %}
 <section class="card">
-  <h2>Aggregate per share link <small class="muted">(last {{ days }} days)</small></h2>
-  <form method="get" action="/admin/analytics" class="row">
-    <label class="inline-form">
-      <span class="muted small">Window:</span>
-      <select name="days">
-        {% for d in [7, 14, 30, 60, 90] %}
-          <option value="{{ d }}" {% if d == days %}selected{% endif %}>{{ d }} days</option>
-        {% endfor %}
-      </select>
-    </label>
-    <button type="submit" class="btn small">Apply</button>
-  </form>
+  <h2>Finish setting up OAuth reporting</h2>
+  <ol>
+    <li>On your laptop (not the production server), run:
+      <pre><code>make ga-oauth-login
+# or:
+python -m scripts.ga_oauth_login</code></pre>
+    </li>
+    <li>A browser tab opens. Sign in with the Google account that has access
+        to GA4 property <code>{{ ga_property_id or "(GA_PROPERTY_ID)" }}</code>
+        and click <strong>Allow</strong>.</li>
+    <li>The script writes the refresh token to <code>{{ ga_oauth_token_path }}</code>.
+        Copy that file to the same path on this server (e.g. <code>scp</code>).</li>
+    <li>Reload this page.</li>
+  </ol>
+  <p class="muted small">
+    Why this two-step? Some GA4 properties (typically personal-account
+    ones) won't let you add a service-account email. The OAuth flow
+    authenticates as <em>your</em> Google identity instead, which the
+    property already trusts.
+  </p>
+</section>
+{% endif %}
 
+{% if ga_reporting_enabled and not error %}
+
+{# ----- Period chooser + (when in detail view) Back link ----- #}
+<section class="card">
+  <div class="row" style="display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap;">
+    <div>
+      {% if selected_link_uid %}
+        <h2 style="margin:0;">Detail &mdash; share link <code>{{ selected_link_uid }}</code></h2>
+        {% set meta = link_index.get(selected_link_uid) %}
+        {% if meta %}
+          <p class="muted small" style="margin:.25rem 0 0;">
+            Folder: <strong>{{ meta.folder_name }}</strong>
+            {% if meta.purpose %}&middot; Purpose: {{ meta.purpose }}{% endif %}
+          </p>
+        {% else %}
+          <p class="muted small" style="margin:.25rem 0 0;">
+            (Share link not in local DB — possibly deleted but still receiving events from cached pages.)
+          </p>
+        {% endif %}
+        <p style="margin:.5rem 0 0;">
+          <a class="btn link small" href="/admin/analytics?period={{ period }}">&larr; All share links</a>
+        </p>
+      {% else %}
+        <h2 style="margin:0;">
+          Aggregate per share link
+          <small class="muted">
+            ({% if period == "all" %}all time{% else %}last {{ period }} days{% endif %})
+          </small>
+        </h2>
+      {% endif %}
+    </div>
+    <form method="get" action="/admin/analytics" class="inline-form" style="margin:0;">
+      {% if selected_link_uid %}
+        <input type="hidden" name="link_uid" value="{{ selected_link_uid }}">
+      {% endif %}
+      <label class="inline-form">
+        <span class="muted small">Window:</span>
+        <select name="period" onchange="this.form.submit()">
+          {% for p in period_options %}
+            <option value="{{ p }}" {% if p == period %}selected{% endif %}>
+              {% if p == "all" %}All time{% else %}{{ p }} days{% endif %}
+            </option>
+          {% endfor %}
+        </select>
+      </label>
+      <noscript><button type="submit" class="btn small">Apply</button></noscript>
+    </form>
+  </div>
+</section>
+
+{# ----- Aggregate table + pagination ----- #}
+<section class="card">
   {% if summaries %}
     <table class="grid">
       <thead>
@@ -48,7 +133,7 @@
           <th>Purpose</th>
           <th>Total opens</th>
           <th>Unique viewers</th>
-          <th></th>
+          {% if not selected_link_uid %}<th></th>{% endif %}
         </tr>
       </thead>
       <tbody>
@@ -60,19 +145,50 @@
           <td>{% if meta and meta.purpose %}{{ meta.purpose }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
           <td>{{ s.total_opens }}</td>
           <td>{{ s.unique_users }}</td>
-          <td><a class="btn small" href="/admin/analytics?link_uid={{ s.share_link_uid }}&days={{ days }}">View detail</a></td>
+          {% if not selected_link_uid %}
+          <td><a class="btn small" href="/admin/analytics?link_uid={{ s.share_link_uid }}&period={{ period }}">View detail</a></td>
+          {% endif %}
         </tr>
       {% endfor %}
       </tbody>
     </table>
+
+    {% if summaries_page and summaries_page.num_pages > 1 %}
+      <div class="row" style="display:flex; align-items:center; justify-content:space-between; margin-top:.75rem;">
+        <span class="muted small">
+          Page {{ summaries_page.page }} of {{ summaries_page.num_pages }}
+          ({{ summaries_page.total }} share link{{ "s" if summaries_page.total != 1 else "" }})
+        </span>
+        <span>
+          {% if summaries_page.has_prev %}
+            <a class="btn small" href="/admin/analytics?period={{ period }}&page={{ summaries_page.page - 1 }}{% if selected_link_uid %}&link_uid={{ selected_link_uid }}{% endif %}">&larr; Prev</a>
+          {% else %}
+            <button class="btn small" disabled>&larr; Prev</button>
+          {% endif %}
+          {% if summaries_page.has_next %}
+            <a class="btn small" href="/admin/analytics?period={{ period }}&page={{ summaries_page.page + 1 }}{% if selected_link_uid %}&link_uid={{ selected_link_uid }}{% endif %}">Next &rarr;</a>
+          {% else %}
+            <button class="btn small" disabled>Next &rarr;</button>
+          {% endif %}
+        </span>
+      </div>
+    {% endif %}
   {% else %}
     <p class="muted">No <code>deck_view</code> events received yet. (After GA4 setup, allow a few minutes for the first events to appear.)</p>
   {% endif %}
 </section>
 
+{# ----- Recent activity (capped at 100 rows server-side) ----- #}
 <section class="card">
-  <h2>Recent activity {% if selected_link_uid %}<small class="muted">— share link <code>{{ selected_link_uid }}</code></small>{% endif %}</h2>
-  <p class="muted small">Each row aggregates events that occurred in the same minute, country, city, and device category.</p>
+  <h2>
+    Recent activity
+    {% if selected_link_uid %}<small class="muted">&mdash; share link <code>{{ selected_link_uid }}</code></small>{% endif %}
+    <small class="muted">(latest {{ recent_cap }})</small>
+  </h2>
+  <p class="muted small">
+    Each row aggregates events that occurred in the same minute, country, city, and device category.
+    For longer history use the GA4 web UI or a BigQuery export.
+  </p>
   {% if recent %}
     <table class="grid">
       <thead>
@@ -96,6 +212,9 @@
       {% endfor %}
       </tbody>
     </table>
+    {% if recent|length >= recent_cap %}
+      <p class="muted small">Showing the {{ recent_cap }} most-recent rows. Older activity is available in GA4 directly.</p>
+    {% endif %}
   {% else %}
     <p class="muted">No recent activity to show.</p>
   {% endif %}

@@ -33,6 +33,11 @@ python-dotenv==1.0.1
 # SDK to query GA4 from the admin UI. Safe to leave installed even if
 # GA is never configured -- the import is deferred.
 google-analytics-data==0.18.16
+# OAuth user-credentials path (alternative to service account, useful
+# when the GA4 property's account-management policy refuses the
+# service-account email's domain). The admin signs in with their own
+# Google identity once via OAuth 2.0 and we cache the refresh token.
+google-auth-oauthlib==1.2.1
 
 # --- Testing (API-boundary tests via FastAPI TestClient) ---
 pytest==8.3.4
